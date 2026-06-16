@@ -330,18 +330,24 @@ def load_config(config_path: Path, repo_root: Path | None = None) -> Config:
 
     _guard_no_secrets(data)
 
+    # The active provider is selected by ``llm.provider`` and configured under
+    # ``llm.providers.<name>``. A flat ``llm:`` block (no ``providers``) is still
+    # accepted for back-compat — its fields are read directly.
     llm = _section(data, "llm")
-    deployment = str(llm.get("deployment", "") or "")
+    provider = str(llm.get("provider", "azure_anthropic"))
+    providers = _section(llm, "providers")
+    src = _section(providers, provider) or llm
+    deployment = str(src.get("deployment", "") or "")
     llm_settings = LLMSettings(
-        provider=str(llm.get("provider", "azure_anthropic")),
-        base_url=str(llm.get("base_url", "") or ""),
+        provider=provider,
+        base_url=str(src.get("base_url", "") or ""),
         deployment=deployment,
-        model=str(llm.get("model", deployment) or deployment or "claude-opus-4-8"),
-        anthropic_version=str(llm.get("anthropic_version", "2023-06-01")),
-        auth_header=str(llm.get("auth_header", "api-key")),
-        temperature=float(llm.get("temperature", 0.0)),  # type: ignore[arg-type]
-        send_temperature=bool(llm.get("send_temperature", True)),
-        max_tokens=int(llm.get("max_tokens", 8192)),  # type: ignore[arg-type]
+        model=str(src.get("model", deployment) or deployment or "claude-opus-4-8"),
+        anthropic_version=str(src.get("anthropic_version", "2023-06-01")),
+        auth_header=str(src.get("auth_header", "api-key")),
+        temperature=float(src.get("temperature", llm.get("temperature", 0.0))),  # type: ignore[arg-type]
+        send_temperature=bool(src.get("send_temperature", True)),
+        max_tokens=int(src.get("max_tokens", 8192)),  # type: ignore[arg-type]
     )
 
     target = _section(data, "target")

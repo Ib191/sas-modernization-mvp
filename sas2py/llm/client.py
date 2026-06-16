@@ -1,26 +1,28 @@
 """LLM API wrapper (key from ``.env``) — CLAUDE.md §9.
 
-A thin wrapper over the Azure-hosted Anthropic ``/messages`` endpoint used by the
-translator (§3.3) and debugger (§3.6). The model id and endpoint come from
-``config.yaml``; the API key comes from ``.env`` via
-:class:`~sas2py.config.Secrets` (never from ``config/`` — CLAUDE.md §9, §11).
+A thin, **multi-provider** wrapper used by the translator (§3.3) and debugger
+(§3.6). The active provider is chosen in ``config.yaml`` (``llm.provider``); the
+API key comes from ``.env`` via :class:`~sas2py.config.Secrets` (never from
+``config/`` — CLAUDE.md §9, §11). Two Azure-hosted providers are supported, one
+selected at a time:
+
+- :data:`PROVIDER_ANTHROPIC` — Claude via the Azure **Anthropic Messages** API
+  (``system`` + ``messages`` + ``max_tokens``; ``anthropic-version`` header).
+- :data:`PROVIDER_RESPONSES` — GPT via the Azure **OpenAI Responses** API
+  (``instructions`` + ``input`` + ``max_output_tokens``; no version header).
+
+Both normalize to the same :class:`LLMResponse`, so callers (and the
+:class:`CompletionClient` protocol the translator depends on) are provider-neutral.
 
 Implementation notes
 --------------------
 The conda env carries only ``pandas``, so this uses the **standard-library**
-``urllib.request`` rather than ``httpx``/``requests``/the ``anthropic`` SDK. Two
-things about the Azure deployment are *uncertain* and therefore configurable:
+``urllib.request`` rather than ``httpx``/``requests``/an SDK. The auth header name
+(``api-key`` vs ``x-api-key``) and whether ``temperature`` is sent are configurable
+per provider; :meth:`LLMClient.smoke_test` makes one minimal call to confirm a
+``200`` + text and auto-falls back between auth headers on ``401``.
 
-1. the auth header name — ``api-key`` (Azure-style) vs ``x-api-key`` (Anthropic
-   native); and
-2. whether the request-body ``model`` must be the deployment name.
-
-:meth:`LLMClient.smoke_test` makes one minimal call to confirm a ``200`` + text and
-auto-falls back from ``api-key`` to ``x-api-key`` on ``401``, reporting which
-worked.
-
-The translator depends only on the small :class:`CompletionClient` protocol, so
-tests inject a fake that returns canned text and **never hit Azure**.
+Tests inject a fake satisfying :class:`CompletionClient` and **never hit Azure**.
 """
 
 from __future__ import annotations
@@ -36,6 +38,12 @@ from typing import Protocol, runtime_checkable
 from sas2py.config import Config, Secrets
 
 logger = logging.getLogger(__name__)
+
+# Provider keys (selected by ``config.llm.provider``). They differ in API shape:
+# Anthropic uses /messages (system + messages); the Responses provider uses the
+# Azure OpenAI /responses API (instructions + input + max_output_tokens).
+PROVIDER_RESPONSES: str = "azure_openai_responses"
+PROVIDER_ANTHROPIC: str = "azure_anthropic"
 
 # Transient HTTP statuses worth retrying with backoff (rate limit / gateway / busy).
 _RETRYABLE_STATUS: frozenset[int] = frozenset({429, 500, 502, 503, 504})
@@ -202,6 +210,45 @@ class LLMClient:
 
     # -- transport -----------------------------------------------------------
 
+    def _is_responses(self) -> bool:
+        """Whether the active provider speaks the Azure OpenAI Responses API."""
+        return self._llm.provider == PROVIDER_RESPONSES
+
+    def _build_request(
+        self,
+        prompt: str,
+        system: str | None,
+        max_tokens: int | None,
+        temperature: float | None,
+        auth_header: str,
+    ) -> tuple[dict[str, object], dict[str, str]]:
+        """Build the (body, headers) for the active provider's API shape."""
+        cap = max_tokens or self._llm.max_tokens
+        headers = {"content-type": "application/json", auth_header: self._api_key or ""}
+        if self._is_responses():
+            # Azure OpenAI Responses API: instructions (system) + input (user).
+            body: dict[str, object] = {
+                "model": self._llm.model,
+                "input": prompt,
+                "max_output_tokens": cap,
+            }
+            if system:
+                body["instructions"] = system
+        else:
+            # Anthropic Messages API: system + messages.
+            headers["anthropic-version"] = self._llm.anthropic_version
+            body = {
+                "model": self._llm.model,
+                "max_tokens": cap,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            if system:
+                body["system"] = system
+        # Some deployments (Anthropic here, GPT-5 reasoning) reject `temperature`.
+        if self._llm.send_temperature:
+            body["temperature"] = self._llm.temperature if temperature is None else temperature
+        return body, headers
+
     def _post(
         self,
         prompt: str,
@@ -211,23 +258,8 @@ class LLMClient:
         temperature: float | None,
         auth_header: str,
     ) -> LLMResponse:
-        body: dict[str, object] = {
-            "model": self._llm.model,
-            "max_tokens": max_tokens or self._llm.max_tokens,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-        # Some Azure deployments deprecate `temperature`; only send it when enabled.
-        if self._llm.send_temperature:
-            body["temperature"] = self._llm.temperature if temperature is None else temperature
-        if system:
-            body["system"] = system
-
+        body, headers = self._build_request(prompt, system, max_tokens, temperature, auth_header)
         data = json.dumps(body).encode("utf-8")
-        headers = {
-            "content-type": "application/json",
-            "anthropic-version": self._llm.anthropic_version,
-            auth_header: self._api_key or "",
-        }
         req = urllib.request.Request(
             self._llm.base_url, data=data, headers=headers, method="POST"
         )
@@ -236,6 +268,8 @@ class LLMClient:
             try:
                 with urllib.request.urlopen(req, timeout=120) as resp:  # noqa: S310 (configured URL)
                     payload = json.loads(resp.read().decode("utf-8"))
+                if self._is_responses():
+                    return _parse_responses_response(payload, fallback_model=self._llm.model)
                 return _parse_messages_response(payload, fallback_model=self._llm.model)
             except urllib.error.HTTPError as exc:
                 detail = exc.read().decode("utf-8", "replace")[:500]
@@ -268,4 +302,26 @@ def _parse_messages_response(payload: dict, fallback_model: str) -> LLMResponse:
         input_tokens=usage.get("input_tokens"),
         output_tokens=usage.get("output_tokens"),
         stop_reason=payload.get("stop_reason"),
+    )
+
+
+def _parse_responses_response(payload: dict, fallback_model: str) -> LLMResponse:
+    """Normalize an Azure OpenAI ``/responses`` response into :class:`LLMResponse`.
+
+    The text lives in ``output[] -> (type=message).content[] -> (type=output_text)``;
+    ``status`` (e.g. ``"completed"``/``"incomplete"``) maps to ``stop_reason``.
+    """
+    text = ""
+    for item in payload.get("output", []):
+        if isinstance(item, dict) and item.get("type") == "message":
+            for chunk in item.get("content", []):
+                if isinstance(chunk, dict) and chunk.get("type") == "output_text":
+                    text += chunk.get("text", "")
+    usage = payload.get("usage", {}) or {}
+    return LLMResponse(
+        text=text,
+        model=str(payload.get("model", fallback_model)),
+        input_tokens=usage.get("input_tokens"),
+        output_tokens=usage.get("output_tokens"),
+        stop_reason=payload.get("status"),
     )

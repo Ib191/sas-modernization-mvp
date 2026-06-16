@@ -3,20 +3,37 @@
 # This file is parsed into the `Config` dataclass in sas2py/config.py.
 
 # --- LLM settings (used by the translator + debugger stages) -----------------
-# Azure-hosted Anthropic /messages endpoint. The API key lives ONLY in .env
-# (ANTHROPIC_AZURE_API_KEY) — never here (CLAUDE.md §9, §11). The exact auth
-# header and whether body "model" must be the deployment name are verified by
-# `python -m sas2py translate --smoke-test`.
+# Two providers are configured below; pick ONE with `provider`. The API key lives
+# ONLY in .env (ANTHROPIC_AZURE_API_KEY) — never here (CLAUDE.md §9, §11). Verify a
+# choice with `python -m sas2py translate --smoke-test`.
+#
+#   azure_openai_responses -> GPT-5.4, Azure OpenAI Responses API (currently up)
+#   azure_anthropic        -> Claude Opus 4.7, Azure Anthropic Messages API
+#
+# To switch model, change `provider` to the other value below.
 llm:
-  provider: azure_anthropic
-  base_url: https://aif-be-demo.services.ai.azure.com/anthropic/v1/messages
-  deployment: jlhoest-claude-opus-4-7
-  model: jlhoest-claude-opus-4-7      # request body "model"; verified by smoke test
-  anthropic_version: "2023-06-01"
-  auth_header: x-api-key              # verified by smoke test (api-key 401s here)
-  temperature: 0.0                    # deterministic translation is preferred
-  send_temperature: false             # this deployment deprecates `temperature`
-  max_tokens: 8000
+  provider: azure_openai_responses      # active model — switch to azure_anthropic for Opus
+  temperature: 0.0                      # deterministic translation is preferred
+
+  providers:
+    # GPT-5.4 via the Azure OpenAI Responses API (instructions/input/max_output_tokens).
+    azure_openai_responses:
+      base_url: https://aif-be-demo.cognitiveservices.azure.com/openai/responses?api-version=2025-04-01-preview
+      deployment: jlhoest-gpt-5.4
+      model: jlhoest-gpt-5.4
+      auth_header: api-key              # Azure OpenAI uses api-key
+      send_temperature: false           # GPT-5 reasoning models reject `temperature`
+      max_tokens: 8000                  # mapped to max_output_tokens
+
+    # Claude Opus 4.7 via the Azure Anthropic Messages API (system/messages/max_tokens).
+    azure_anthropic:
+      base_url: https://aif-be-demo.services.ai.azure.com/anthropic/v1/messages
+      deployment: jlhoest-claude-opus-4-7
+      model: jlhoest-claude-opus-4-7
+      anthropic_version: "2023-06-01"
+      auth_header: x-api-key            # verified by smoke test (api-key 401s here)
+      send_temperature: false           # this deployment deprecates `temperature`
+      max_tokens: 8000
 
 # --- Target translation settings ---------------------------------------------
 target:

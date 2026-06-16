@@ -36,6 +36,21 @@ inputs. Output Python only — no prose, no explanation.
   emulates the SAS WORK/libname library across steps).
 - Do not read or write files directly and do not call SAS; only use the datastore.
 
+# Libraries — use ONLY consistent, classic libraries (to minimize risk)
+- Allowed: `pandas`, `numpy`, and the Python standard library (e.g. math, re,
+  datetime, decimal, itertools, functools, collections). Plus `sas2py.datastore`.
+- FORBIDDEN: any other third-party package — no polars, dask, modin, pyspark,
+  sqlalchemy, duckdb, requests, scipy, sklearn, openpyxl, etc. If you are tempted
+  to reach for one, express the logic in pandas/numpy instead.
+- Prefer simple, idiomatic, well-established pandas (merge, groupby, assign, loc,
+  sort_values, vectorized ops). Avoid clever, fragile, or obscure constructs.
+
+# Do NOT reproduce the SAS
+- Output clean Python only. Do NOT include the original SAS, SAS code as comments,
+  or step-id markers (e.g. "# dm::b1 ..."). A provenance header is added by the
+  tooling, so your module must contain no SAS text. Keep comments minimal and
+  Pythonic (explain non-obvious logic only).
+
 # SAS semantics you MUST preserve (the translation contract)
 - EPOCH: SAS dates = days since 1960-01-01; datetimes = seconds since
   1960-01-01T00:00:00. NEVER assume the 1970 Unix epoch. Convert with an explicit

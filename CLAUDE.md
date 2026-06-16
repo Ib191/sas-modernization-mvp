@@ -171,8 +171,15 @@ preferred — keep them grouped under `workspace/` by default.
 - Type hints everywhere; **NumPy-style docstrings**; dataclasses for artifacts;
   pure functions where practical; structured logging; deterministic, cache-aware
   re-runs.
-- Every `built/` file keeps its original SAS as a header comment block
-  (traceability / audit — this is financial-sector work).
+- Every `built/` file keeps a **slim provenance header** (source `.sas` path,
+  program/step node ids, source **sha256**, generated-at) linking it to its
+  original SAS for traceability/audit (financial-sector work). The verbatim SAS is
+  **not** embedded — the `.sas` source remains the system of record — and the
+  generated body must contain no SAS text or step-id markers.
+- Generated modules use **only consistent, classic libraries**: `pandas`, `numpy`,
+  and the Python standard library (plus `sas2py.datastore`). Other third-party
+  packages are rejected by a translator-side import allowlist + pre-run syntax
+  check, which feed the repair loop — minimizing runtime risk.
 
 ## 10. Development workflow
 
