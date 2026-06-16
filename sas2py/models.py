@@ -363,13 +363,6 @@ class Inventory:
 # ===========================================================================
 
 
-class EdgeKind(str, Enum):
-    """What flows along a dependency edge (CLAUDE.md §3.2)."""
-
-    DATASET = "DATASET"
-    MACROVAR = "MACROVAR"
-
-
 class DiffKind(str, Enum):
     """Dimension along which actual output diverges from expected (CLAUDE.md §2)."""
 
@@ -402,54 +395,206 @@ class DatasetRef:
     name: str
 
 
+# The Stage 2 graph is derived purely from ``inventory.json`` (it does not
+# re-parse SAS). Nodes are referenced *lightly* (id + kind); full node detail
+# (source text, schemas) stays in the inventory. Four edge kinds are kept —
+# reads / writes / calls / depends_on (CLAUDE.md §3.2). Serialization to/from the
+# canonical ``graph.json`` lives in :mod:`sas2py.stages.graph`.
+
+GRAPH_EDGE_KINDS: tuple[str, ...] = ("reads", "writes", "calls", "depends_on")
+GRAPH_FLAG_KINDS: tuple[str, ...] = (
+    "undefined_macro_call",
+    "ambiguous_writer",
+    "cycle",
+)
+
+
 @dataclass
-class GraphNode:
-    """A node in the dataset-level dependency DAG (CLAUDE.md §3.2)."""
+class GraphNodeRef:
+    """A lightweight node-index entry (``id`` + ``kind``).
 
-    node_id: str
-    label: str
-    produces: list[DatasetRef] = field(default_factory=list)
-    consumes: list[DatasetRef] = field(default_factory=list)
-    relative_path: str | None = None
-    block_id: str | None = None
+    The graph never duplicates inventory node detail; it only indexes which
+    inventory nodes participate so every edge endpoint is referentially valid.
+
+    Attributes
+    ----------
+    id
+        The inventory node id (program / proc / macro / dataset / column).
+    kind
+        ``"program" | "proc" | "macro" | "dataset" | "column"``.
+    """
+
+    id: str
+    kind: str
 
 
 @dataclass
-class Edge:
-    """A directed dependency edge labeled with the dataset/macrovar that flows."""
+class GraphEdge:
+    """A directed edge between two inventory node ids (CLAUDE.md §3.2).
 
-    src: str
-    dst: str
-    flow: str
-    kind: EdgeKind
+    Direction by kind: ``reads``/``writes`` are Proc→target (dataset, or column
+    where the inventory named columns); ``calls`` is Program→Macro; ``depends_on``
+    is consumer-program→producer-program.
+
+    Attributes
+    ----------
+    kind
+        One of :data:`GRAPH_EDGE_KINDS`.
+    source, target
+        Endpoint node ids (both must exist in :class:`DependencyGraph.node_index`).
+    attrs
+        Edge metadata: ``{"line": int}`` for ``calls``; ``{"via_datasets": [...]}``
+        for ``depends_on``; empty for ``reads``/``writes``.
+    """
+
+    kind: str
+    source: str
+    target: str
+    attrs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class DatasetLineage:
+    """The lineage spine for one dataset: who produces and consumes it.
+
+    Attributes
+    ----------
+    produced_by, consumed_by
+        Proc node ids that write / read this dataset.
+    writer_programs, reader_programs
+        Owning program ids of those procs.
+    ambiguous_writer
+        ``True`` when more than one *program* writes this dataset, so lineage is
+        non-deterministic and a human must resolve it (CLAUDE.md §11).
+    """
+
+    produced_by: list[str] = field(default_factory=list)
+    consumed_by: list[str] = field(default_factory=list)
+    writer_programs: list[str] = field(default_factory=list)
+    reader_programs: list[str] = field(default_factory=list)
+    ambiguous_writer: bool = False
+
+
+@dataclass
+class CycleEdge:
+    """One ``depends_on`` edge participating in a cycle (consumer→producer)."""
+
+    source: str
+    target: str
+    via_datasets: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CycleGroup:
+    """A strongly-connected component of the program ``depends_on`` graph.
+
+    A genuine cycle is *reported*, never silently broken into a fake DAG
+    (CLAUDE.md §3.2). The condensation treats the whole group as one unit.
+
+    Attributes
+    ----------
+    programs
+        Program ids in the cyclic group (size > 1).
+    edges
+        The ``depends_on`` edges (with bridging datasets) forming the cycle.
+    """
+
+    programs: list[str] = field(default_factory=list)
+    edges: list[CycleEdge] = field(default_factory=list)
+
+
+@dataclass
+class GraphFlag:
+    """A human-actionable graph anomaly (CLAUDE.md §11).
+
+    Attributes
+    ----------
+    kind
+        One of :data:`GRAPH_FLAG_KINDS`.
+    detail
+        The kind's fields, e.g. ``{"program": ..., "macro": ...}`` for
+        ``undefined_macro_call`` or ``{"dataset": ..., "writers": [...]}`` for
+        ``ambiguous_writer``. Serialized flat alongside ``kind``.
+    """
+
+    kind: str
+    detail: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class GraphStats:
+    """Summary counts for ``graph.json``'s ``stats`` block.
+
+    Attributes
+    ----------
+    programs
+        Number of program nodes.
+    edges
+        Per-kind edge counts ``{"reads", "writes", "calls", "depends_on"}``.
+    is_dag
+        ``False`` when the program ``depends_on`` graph has a cycle.
+    cycles
+        Number of cyclic groups (strongly-connected components of size > 1).
+    """
+
+    programs: int = 0
+    edges: dict[str, int] = field(default_factory=dict)
+    is_dag: bool = True
+    cycles: int = 0
 
 
 @dataclass
 class DependencyGraph:
-    """The dataset-level dependency DAG (CLAUDE.md §3.2, §7)."""
+    """The Stage 2 artifact: the dataset-lineage DAG + program execution order.
 
-    nodes: list[GraphNode] = field(default_factory=list)
-    edges: list[Edge] = field(default_factory=list)
+    Built entirely from ``inventory.json`` (CLAUDE.md §3.2). Serialization to/from
+    the canonical ``graph.json`` shape lives in :mod:`sas2py.stages.graph`; this
+    stays pure data.
+
+    Attributes
+    ----------
+    schema_version
+        Schema version of the emitted JSON (``"1.0"``).
+    source_inventory
+        Relative path of the inventory this graph was derived from.
+    generated_at
+        ISO-8601 UTC timestamp.
+    stats
+        Summary counts (programs, per-kind edge counts, ``is_dag``, cycle count).
+    node_index
+        Lightweight id+kind index of every participating inventory node.
+    edges
+        All ``reads``/``writes``/``calls``/``depends_on`` edges.
+    program_execution_order
+        Producers before consumers (Kahn topological sort over ``depends_on``;
+        over the condensation when cyclic).
+    cycles
+        Strongly-connected program groups (empty when ``stats.is_dag``).
+    dataset_lineage
+        Per-dataset producer/consumer spine, keyed by dataset id.
+    flags
+        Human-actionable anomalies (undefined macro calls, ambiguous writers,
+        cycles).
+    """
+
+    schema_version: str = "1.0"
+    source_inventory: str = ""
+    generated_at: str = ""
+    stats: GraphStats = field(default_factory=GraphStats)
+    node_index: list[GraphNodeRef] = field(default_factory=list)
+    edges: list[GraphEdge] = field(default_factory=list)
+    program_execution_order: list[str] = field(default_factory=list)
+    cycles: list[CycleGroup] = field(default_factory=list)
+    dataset_lineage: dict[str, DatasetLineage] = field(default_factory=dict)
+    flags: list[GraphFlag] = field(default_factory=list)
 
     def topo_order(self) -> list[str]:
-        """Return node ids in a valid topological execution order.
+        """Return the program execution order (producers before consumers).
 
-        Raises
-        ------
-        NotImplementedError
-            Stage 2 is still a stub.
+        Over the SCC condensation when the graph is cyclic; the orchestrator
+        (CLAUDE.md §3.4) consumes this directly.
         """
-        raise NotImplementedError("# TODO(phase 2): topological sort over edges")
-
-    def to_mermaid(self) -> str:
-        """Render the DAG as Mermaid for human review.
-
-        Raises
-        ------
-        NotImplementedError
-            Stage 2 is still a stub.
-        """
-        raise NotImplementedError("# TODO(phase 2): render nodes/edges to Mermaid")
+        return list(self.program_execution_order)
 
 
 @dataclass

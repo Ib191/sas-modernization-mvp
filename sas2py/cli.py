@@ -15,12 +15,12 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
+from sas2py.stages import graph as graph_stage
 from sas2py.stages import inventory as inventory_stage
 
 logger = logging.getLogger(__name__)
 
 _NOT_IMPLEMENTED = (
-    "graph",
     "translate",
     "run",
     "validate",
@@ -40,6 +40,12 @@ def build_parser() -> argparse.ArgumentParser:
     inv.add_argument("--codebase-folder", required=True, type=Path)
     inv.add_argument("--output-dir", type=Path, default=Path("output"))
     inv.set_defaults(func=cmd_inventory)
+
+    gr = sub.add_parser("graph", help="Stage 2 — build the dependency graph.")
+    gr.add_argument("--codebase-folder", required=True, type=Path)
+    gr.add_argument("--output-dir", type=Path, default=Path("output"))
+    gr.add_argument("--program", type=str, default=None)
+    gr.set_defaults(func=cmd_graph)
 
     for name in _NOT_IMPLEMENTED:
         p = sub.add_parser(name, help=f"Stage not yet implemented ({name}).")
@@ -62,6 +68,25 @@ def cmd_inventory(args: argparse.Namespace) -> int:
         f"{inv.stats.macros} macros, {inv.stats.datasets} datasets, "
         f"{inv.stats.columns} columns, {inv.stats.flagged} flagged → "
         f"{args.output_dir}/inventory.json"
+    )
+    return 0
+
+
+def cmd_graph(args: argparse.Namespace) -> int:
+    """Run Stage 2 (graph) — see :mod:`sas2py.stages.graph`."""
+    try:
+        graph = graph_stage.run_graph(args.output_dir, program=args.program)
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        return 2
+    except KeyError as exc:
+        logger.error("%s", exc)
+        return 2
+    print(
+        f"graph: {graph.stats.programs} programs, "
+        f"{graph.stats.edges['depends_on']} depends_on edges, "
+        f"is_dag={graph.stats.is_dag}, cycles={graph.stats.cycles} → "
+        f"{args.output_dir}/graph.json"
     )
     return 0
 
