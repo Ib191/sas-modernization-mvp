@@ -8,3 +8,19 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Runtime I/O for a given codebase (CLAUDE.md §8) — data is never committed.
+# Directory structure is preserved via .gitkeep markers.
+workspace/**
+!workspace/
+!workspace/**/
+!workspace/**/.gitkeep
+
