@@ -1,0 +1,50 @@
+# Non-secret configuration for the SAS-to-Python transpiler.
+# Secrets (API keys) live in `.env` only — never here (CLAUDE.md §9, §11).
+# This file is parsed into the `Config` dataclass in sas2py/config.py.
+
+# --- LLM settings (used by the translator + debugger stages) -----------------
+llm:
+  # Default to the latest, most capable Claude model for translation fidelity.
+  model: "claude-opus-4-8"
+  temperature: 0.0          # deterministic translation is preferred
+  max_tokens: 8192
+  # Provider is implicit (Anthropic) for v1; see OPEN QUESTION in llm/client.py.
+
+# --- Target translation settings ---------------------------------------------
+target:
+  library: "pandas"         # canonical target library (CLAUDE.md §9)
+  # DuckDB is an optional consideration for PROC SQL-heavy code (§9); off by default.
+  use_duckdb_for_sql: false
+
+# --- Reconciliation tolerances (CLAUDE.md §2 success criterion) --------------
+# Consumed by sas2py/reconcile.py. Equivalence is order-insensitive; floats are
+# compared within tolerance; dtypes must be compatible.
+tolerances:
+  float_rtol: 1.0e-9        # relative tolerance for numeric columns
+  float_atol: 1.0e-12       # absolute tolerance for numeric columns
+  # SAS numeric missing (.) and special missings sort smallest and must be
+  # matched exactly, not treated as NaN-equality (CLAUDE.md §5: missing values).
+  treat_missing_as_equal: true
+  # Trailing-blank / case handling for CHAR columns (CLAUDE.md §5: char vars).
+  strip_trailing_blanks: true
+  case_sensitive_char: true
+
+# --- Debugger attempt limits (CLAUDE.md §3.6) --------------------------------
+attempts:
+  per_file_limit: 5         # max debug iterations per non-reconciling file
+
+# --- Orchestrator settings (CLAUDE.md §3.4) ----------------------------------
+orchestrator:
+  max_parallelism: 4        # independent-branch parallelism degree
+  fail_fast: false          # continue other branches when one node fails
+
+# --- Paths (relative to repo root unless absolute) ---------------------------
+# Mirror of the §8 workspace layout. `built/` and `output/` may be promoted to
+# top-level later; kept under workspace/ by default (CLAUDE.md §8).
+paths:
+  sas_src: "workspace/sas_src"     # input SAS (read-only)
+  input: "workspace/input"         # input datasets the SAS consumes
+  expected: "workspace/expected"   # reference SAS output = reconciliation truth
+  built: "workspace/built"         # translated Python, mirrors sas_src/
+  work: "workspace/work"           # parquet intermediates (WORK/libname store, §4)
+  output: "workspace/output"       # inventory.json, graph.*, manifest.json, validation/

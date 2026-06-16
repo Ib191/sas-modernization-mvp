@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sas2py"
+version = "0.0.0"
+description = "SAS-to-Python (pandas) transpiler with reconciliation-driven validation."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+authors = [{ name = "SAS Modernization MVP" }]
+
+# Runtime dependencies. Versions are intentionally lower-bounded only; pin in a
+# lockfile per deployment. See CLAUDE.md §9 (tech stack).
+dependencies = [
+    "pandas>=2.1",        # canonical target library (CLAUDE.md §9)
+    "pyarrow>=14.0",      # parquet engine for the WORK/libname store (§4)
+    "pyyaml>=6.0",        # config/config.yaml loading (§9)
+    "python-dotenv>=1.0", # secret loading from .env (§9)
+    "networkx>=3.2",      # dependency DAG: topo order / cycle checks (§3.2)
+    "anthropic>=0.40",    # default LLM provider for the translator (§9, llm/client.py)
+]
+
+[project.optional-dependencies]
+# DuckDB is an optional, documented consideration for PROC SQL-heavy translation
+# (CLAUDE.md §9) — not required for v1.
+duckdb = ["duckdb>=0.10"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+    "mypy>=1.10",
+]
+
+[project.scripts]
+# Single CLI entry point that wires the six stages (CLAUDE.md §3, §8 cli.py).
+sas2py = "sas2py.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sas2py"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
