@@ -1,19 +1,21 @@
-"""Single-script run harness (subprocess isolation) for the translator loop.
+"""Single-script run harness (subprocess isolation) — shared by translator & orchestrator.
 
-Runs one generated ``.py`` in a child process against a shared
-``workspace/work/`` store, capturing stdout, stderr, and the exit code. This is a
-*temporary* in-order driver used by the translator's run/debug loop (CLAUDE.md
-§3.3); the DAG orchestrator (§3.4) will later replace it.
+Runs one generated ``.py`` in a child process against the parquet/pickle datastore,
+capturing stdout, stderr, and the exit code. It is the **shared** execution
+primitive used both by the translator's per-file verification loop and by the
+Stage 4 **orchestrator** (the canonical DAG executor, CLAUDE.md §3.4).
 
 Isolation rationale
 -------------------
 Each step runs in its own process so a crash, a polluted global, or a stray
-``sys.exit`` cannot corrupt the translator or another step. State is shared only
-through the parquet/pickle datastore (CLAUDE.md §4), addressed via environment
-variables the child reads:
+``sys.exit`` cannot corrupt the caller or another step. State is shared only
+through the datastore (CLAUDE.md §4), addressed via environment variables the child
+reads:
 
-- ``SAS2PY_WORK``        — the WORK root (shared intermediates);
+- ``SAS2PY_WORK``        — the datastore root;
 - ``SAS2PY_INPUT_ROOT``  — the codebase folder (resolves ``file:`` inputs);
+- ``SAS2PY_ISOLATED``    — ``"1"`` enables per-program WORK scoping (orchestrator);
+- ``SAS2PY_SCOPE``       — the active program scope when isolated;
 - ``PYTHONPATH``         — augmented so the child can ``import sas2py``.
 """
 
@@ -72,6 +74,8 @@ def run_script(
     input_root: Path,
     clean: bool = False,
     timeout: float = 300.0,
+    isolated: bool = False,
+    scope: str | None = None,
 ) -> RunResult:
     """Execute one translated ``.py`` in a subprocess against ``work_dir``.
 
@@ -80,13 +84,18 @@ def run_script(
     py_path
         The generated module to run.
     work_dir
-        The shared WORK store (``SAS2PY_WORK``).
+        The datastore root (``SAS2PY_WORK``).
     input_root
         Codebase folder for resolving ``file:`` inputs (``SAS2PY_INPUT_ROOT``).
     clean
         If ``True``, empty ``work_dir`` before running (a clean run).
     timeout
         Seconds before the child is killed.
+    isolated
+        Enable per-program WORK isolation in the child's datastore
+        (``SAS2PY_ISOLATED``). The orchestrator sets this; the translator does not.
+    scope
+        The active program scope when ``isolated`` (``SAS2PY_SCOPE``).
 
     Returns
     -------
@@ -104,6 +113,11 @@ def run_script(
     env["PYTHONPATH"] = os.pathsep.join(p for p in (str(root), existing_pp) if p)
     env["SAS2PY_WORK"] = str(work_dir.resolve())
     env["SAS2PY_INPUT_ROOT"] = str(Path(input_root).resolve())
+    env["SAS2PY_ISOLATED"] = "1" if isolated else "0"
+    if scope:
+        env["SAS2PY_SCOPE"] = scope
+    else:
+        env.pop("SAS2PY_SCOPE", None)
 
     try:
         proc = subprocess.run(

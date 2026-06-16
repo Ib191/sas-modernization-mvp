@@ -15,8 +15,19 @@ Keys are the **dataset ids** used throughout the pipeline:
 
 Generated modules use the module-level :func:`load` / :func:`save` convenience
 functions, which resolve a default :class:`DataStore` from environment variables
-(set by the run harness): ``SAS2PY_WORK`` (the WORK root) and ``SAS2PY_INPUT_ROOT``
-(the codebase folder, for resolving ``file:`` ids).
+(set by the run harness): ``SAS2PY_WORK`` (the WORK root), ``SAS2PY_INPUT_ROOT``
+(the codebase folder, for resolving ``file:`` ids), and — when the orchestrator
+runs — ``SAS2PY_ISOLATED`` / ``SAS2PY_SCOPE``.
+
+WORK isolation (CLAUDE.md §4; orchestrator Stage 4)
+---------------------------------------------------
+SAS ``WORK`` is **per-session**: same-named WORK datasets in independent programs
+are different tables. In **isolated** mode the store scopes any WORK dataset
+(libref ``work`` / unqualified) to a per-program subdirectory, while permanent
+librefs and ``file:`` ids resolve to a single **shared** store (true cross-program
+lineage). In the default **flat** mode (``isolated=False``) every id resolves under
+one root — preserving the original single-run behavior used by the translator's
+per-file verification.
 
 Storage format
 --------------
@@ -59,36 +70,90 @@ def safe_filename(dataset_id: str) -> str:
     return _SAFE_RE.sub("_", dataset_id).strip("_")
 
 
+def is_work_id(dataset_id: str) -> bool:
+    """Whether ``dataset_id`` is a temporary WORK dataset (per-session scope).
+
+    ``file:`` ids are external (shared); a ``<libref>.<name>`` id is WORK only when
+    its libref is ``work``; an unqualified name defaults to ``work`` (SAS rule).
+    """
+    if dataset_id.startswith("file:"):
+        return False
+    libref = dataset_id.split(".", 1)[0] if "." in dataset_id else "work"
+    return libref.lower() == "work"
+
+
 class DataStore:
     """A file-backed key-value store of datasets keyed by dataset id (§4).
 
     Parameters
     ----------
     work_root
-        Directory backing the WORK library and assigned libnames
-        (``workspace/work/``). Created if missing.
+        Base directory for materialized datasets (``workspace/work/``). Created if
+        missing.
     input_root
         Root for resolving ``file:<path>`` ids to physical files (the codebase
         folder). Defaults to the current directory.
+    isolated
+        When ``True``, WORK datasets are scoped per :attr:`scope` and permanent /
+        ``file:`` ids go to a single shared store (orchestrator mode). When
+        ``False`` (default), all ids resolve flat under ``work_root`` (translator
+        mode — preserves prior behavior).
+    scope
+        The active program scope for WORK isolation (set per program by the
+        orchestrator); ignored when ``isolated`` is ``False``.
     """
 
-    def __init__(self, work_root: Path, input_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        work_root: Path,
+        input_root: Path | None = None,
+        *,
+        isolated: bool = False,
+        scope: str | None = None,
+    ) -> None:
         self.work_root = Path(work_root)
         self.input_root = Path(input_root) if input_root is not None else Path(".")
+        self.isolated = isolated
+        self.scope = scope
         self.work_root.mkdir(parents=True, exist_ok=True)
         self._index: dict[str, Path] = {}
 
+    def set_scope(self, scope: str | None) -> None:
+        """Set the active per-program WORK scope (isolated mode)."""
+        self.scope = scope
+        self._index.clear()
+
     # -- path resolution -----------------------------------------------------
 
+    def _base_dir(self, dataset_id: str) -> Path:
+        if not self.isolated:
+            return self.work_root  # flat layout (backward compatible)
+        if is_work_id(dataset_id):
+            return self.work_root / "_work" / safe_filename(self.scope or "_noscope")
+        return self.work_root / "_shared"
+
     def path_for(self, dataset_id: str) -> Path:
-        """Return the WORK path backing ``dataset_id`` (may not yet exist)."""
-        path = self.work_root / f"{safe_filename(dataset_id)}{_EXT}"
+        """Return the path backing ``dataset_id`` (may not yet exist)."""
+        path = self._base_dir(dataset_id) / f"{safe_filename(dataset_id)}{_EXT}"
         self._index[dataset_id] = path
         return path
 
     def exists(self, dataset_id: str) -> bool:
-        """Whether ``dataset_id`` is already materialized in the WORK store."""
+        """Whether ``dataset_id`` is already materialized in its store location."""
         return self.path_for(dataset_id).exists()
+
+    def can_resolve(self, dataset_id: str) -> bool:
+        """Whether a :meth:`load` would succeed without a producer running.
+
+        ``True`` if the dataset is already materialized, or it is a ``file:`` id
+        whose physical file exists (so it can be ingested on demand).
+        """
+        if self.exists(dataset_id):
+            return True
+        if dataset_id.startswith("file:"):
+            rel = dataset_id[len("file:") :]
+            return (self.input_root / rel).is_file() or Path(rel).is_file()
+        return False
 
     # -- read / write --------------------------------------------------------
 
@@ -188,12 +253,14 @@ _default_store: DataStore | None = None
 
 
 def _store() -> DataStore:
-    """Lazily build the default store from ``SAS2PY_WORK`` / ``SAS2PY_INPUT_ROOT``."""
+    """Lazily build the default store from the run-harness environment variables."""
     global _default_store
     if _default_store is None:
         work = Path(os.environ.get("SAS2PY_WORK", "workspace/work"))
         inp = Path(os.environ.get("SAS2PY_INPUT_ROOT", "."))
-        _default_store = DataStore(work, input_root=inp)
+        isolated = os.environ.get("SAS2PY_ISOLATED") == "1"
+        scope = os.environ.get("SAS2PY_SCOPE") or None
+        _default_store = DataStore(work, input_root=inp, isolated=isolated, scope=scope)
     return _default_store
 
 

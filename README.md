@@ -22,14 +22,15 @@ still to come — see the status table below.)
 |---|-------|---------|--------|
 | 1 | **Inventory** — parse `.sas` into a lineage inventory of programs / steps / macros / datasets / columns | `sas2py inventory` | ✅ implemented |
 | 2 | **Graph** — derive the dataset-lineage DAG, program execution order, and per-program context slices | `sas2py graph` | ✅ implemented |
-| 3 | **Translator** — LLM-assisted SAS → runnable pandas, one `.py` per `.sas`; runs & auto-fixes each file | `sas2py translate` | ✅ implemented |
-| 4 | **Orchestrator** — DAG executor over `graph.json` (topological order, parallel branches) | `sas2py run` | 🚧 stub |
+| 3 | **Translator** — LLM-assisted SAS → runnable pandas, one `.py` per `.sas`; verifies & auto-fixes each file | `sas2py translate` | ✅ implemented |
+| 4 | **Orchestrator** — DAG executor over `graph.json`; runs the pipeline in dependency order with per-program WORK isolation and **persists candidate outputs** | `sas2py run` | ✅ implemented |
 | 5 | **Validator** — run each built step and reconcile its output against the reference SAS output | `sas2py validate` | 🚧 stub |
 | 6 | **Debugger** — iterate on files that fail to run **or fail to reconcile** | `sas2py debug` | 🚧 stub |
 
-Stages 4–6 are registered on the CLI but currently print "not implemented" and exit
-non-zero. The Stage 3 translator ships a **temporary in-order run/debug driver**
-that the Stage 4 orchestrator will later replace.
+Stages 5–6 are registered on the CLI but currently print "not implemented" and exit
+non-zero. The **Stage 4 orchestrator is now the canonical pipeline executor**: the
+Stage 3 translator's per-file run/debug loop is retained only for *translation
+verification + LLM repair*, not for running the pipeline.
 
 ---
 
@@ -54,9 +55,9 @@ run from the repo root) or as `sas2py <stage> …` (after `pip install -e .`).
 
 ## 2. Configure the LLM (Stage 3 only)
 
-Stages 1–2 need no LLM. Stage 3 calls an **Azure-hosted Anthropic** `/messages`
-endpoint. Non-secret settings live in [`config/config.yaml`](./config/config.yaml);
-the **API key lives only in `.env`** (gitignored — never commit it):
+Stages 1–2 and Stage 4 need no LLM — only the **translator** (Stage 3) calls it.
+Non-secret settings live in [`config/config.yaml`](./config/config.yaml); the
+**API key lives only in `.env`** (gitignored — never commit it):
 
 ```bash
 cp .env.example .env
@@ -64,16 +65,22 @@ cp .env.example .env
 #   ANTHROPIC_AZURE_API_KEY=<your-key>
 ```
 
+Two Azure-hosted providers are configured; pick one with `llm.provider` in
+`config.yaml` (one or the other):
+
+- `azure_openai_responses` — **GPT-5** via the Azure OpenAI Responses API (active default);
+- `azure_anthropic` — **Claude Opus** via the Azure Anthropic Messages API.
+
 Confirm connectivity before translating (one minimal call; makes no changes):
 
 ```bash
 python -m sas2py translate --smoke-test
-# → smoke-test: OK · auth_header=x-api-key · model=claude-opus-4-7 · reply='OK'
+# → smoke-test: OK · auth_header=api-key · model=… · reply='OK'
 ```
 
 The smoke test auto-discovers the working auth header (`api-key` vs `x-api-key`).
-This deployment uses **`x-api-key`** and **rejects `temperature`**, so
-`config.yaml` sets `auth_header: x-api-key` and `send_temperature: false`.
+GPT-5/Opus reasoning deployments reject `temperature`, so the provider blocks set
+`send_temperature: false`.
 
 ---
 
@@ -144,6 +151,40 @@ python -m sas2py graph --codebase-folder examples/retail \
 # also writes workspace/output/subgraph_PROGRAM_02_store_summary.mmd
 ```
 
+### Stage 4 — run the pipeline and persist outputs
+
+The **orchestrator** executes everything that was translated (`status ==
+translated_ok`), in dependency order, and **persists the output datasets** — the
+candidate outputs the Validator will reconcile:
+
+```bash
+python -m sas2py run \
+    --codebase-folder examples/retail \
+    --output-dir workspace/output \
+    --built-dir workspace/built \
+    --clean
+# → run: {'ran_ok': N, ...} · K candidate outputs → workspace/output/run_report.md
+```
+
+It produces:
+
+- `workspace/outputs/<dataset>.parquet` — the candidate output datasets;
+- `workspace/output/run_manifest.json` — `dataset_id → {file, rows, cols, role, produced_by}`;
+- `workspace/output/run_report.{json,md}` — per-program status with reason.
+
+Per-program status is one of `ran_ok`, `failed`, or `skipped:<reason>` where reason
+is `not_translated`, `missing_input` (an external input file is absent —
+environmental, kept distinct from a defect), `blocked_upstream` (a required shared
+dataset's producer was skipped/failed), or `cyclic_dependency`.
+
+**WORK isolation (key model).** SAS `WORK` is per-session, so the orchestrator
+scopes every `WORK`/temporary dataset **per program** — two independent programs
+that both create `work.tmp` never collide. Cross-program lineage flows **only**
+through **permanent libraries** (e.g. `lib.x`, `sdtm.dm`) and external files. (The
+`retail` example hands off via a `WORK` dataset, so under isolation its two programs
+are independent — to chain programs through the orchestrator, write the handoff to a
+permanent libref.)
+
 ---
 
 ## 4. What each command produces
@@ -154,10 +195,15 @@ workspace/
 │   ├── inventory.json / inventory.md          # Stage 1: node inventory + human view
 │   ├── graph.json / graph.mmd                 # Stage 2: lineage DAG + Mermaid overview
 │   ├── context/<program>.md                   # Stage 2: per-program LLM context slices
-│   └── translation_report.json / .md          # Stage 3: per-file run status
+│   ├── translation_report.json / .md          # Stage 3: per-file translation status
+│   ├── run_report.json / .md                  # Stage 4: per-program run status
+│   └── run_manifest.json                       # Stage 4: candidate-output index
 ├── built/<codebase-name>/                     # Stage 3: the translated 1:1 mirror (deliverable)
 │   └── …  one .py per .sas, non-.sas copied verbatim
-└── work/                                       # the parquet WORK/libname store (intermediates)
+├── outputs/<dataset>.parquet                   # Stage 4: persisted candidate outputs (for Validation)
+└── work/                                       # the datastore (parquet intermediates)
+    ├── _shared/                                #   permanent-libref + file: datasets (shared)
+    └── _work/<program>/                        #   per-program WORK (isolated) — orchestrator runs
 ```
 
 The mirror is namespaced as `built/<codebase-name>/` so `built/` can later hold
@@ -176,11 +222,19 @@ python -m sas2py graph     --codebase-folder <path> [--output-dir ./output] [--p
 python -m sas2py translate --codebase-folder <path> [--output-dir ./output]
                            [--built-dir ./built] [--max-attempts 5] [--no-run] [--smoke-test]
 
-# Stages 4–6 — registered but NOT yet implemented (print a message, exit non-zero)
-python -m sas2py run       …   # Stage 4 — Orchestrator (DAG executor)
+# Stage 4 — Run (orchestrate)
+python -m sas2py run       --codebase-folder <path> [--output-dir ./output] [--built-dir ./built]
+                           [--jobs 1] [--resume] [--from <program>] [--only <program …>] [--clean]
+
+# Stages 5–6 — registered but NOT yet implemented (print a message, exit non-zero)
 python -m sas2py validate  …   # Stage 5 — Validator (reconciliation)
 python -m sas2py debug     …   # Stage 6 — Debugger (fix run/reconcile failures)
 ```
+
+`--resume` skips programs whose outputs already exist; `--from <program>` runs from
+a program onward; `--only <program …>` runs a subset plus its required upstream;
+`--clean` wipes `work/` and `outputs/` first. `--jobs >1` is accepted but v1 runs
+sequentially (deterministic).
 
 Each stage is also runnable directly as a module, e.g.
 `python -m sas2py.stages.inventory …`, `python -m sas2py.stages.graph …`,
@@ -192,11 +246,13 @@ Each stage is also runnable directly as a module, e.g.
 python -m sas2py inventory --codebase-folder /path/to/your/sas --output-dir workspace/output
 python -m sas2py graph     --codebase-folder /path/to/your/sas --output-dir workspace/output
 python -m sas2py translate --codebase-folder /path/to/your/sas --output-dir workspace/output --built-dir workspace/built
+python -m sas2py run       --codebase-folder /path/to/your/sas --output-dir workspace/output --built-dir workspace/built --clean
 ```
 
 Notes:
 - Stages are ordered; run them in sequence (Stage 2 consumes Stage 1's
-  `inventory.json`, Stage 3 consumes Stage 2's `graph.json` + context slices).
+  `inventory.json`; Stage 3 consumes Stage 2's `graph.json` + context slices;
+  Stage 4 consumes all three + the built modules).
 - External inputs referenced by the SAS (`infile`, `proc import datafile=…`) are
   resolved **relative to `--codebase-folder`**, so keep the data with the scripts
   (as in `examples/retail/raw/`) or pass absolute paths in the SAS.
@@ -205,26 +261,35 @@ Notes:
 
 ## 7. Shared-state model (`CLAUDE.md` §4)
 
-SAS global state (WORK library, libnames) is emulated explicitly: every
-intermediate dataset is materialized under `workspace/work/` (parquet, with a
-pickle fallback if `pyarrow` is unavailable). Each generated `.py` reads its inputs
-via `datastore.load("<dataset_id>")` and writes outputs via
-`datastore.save("<dataset_id>", df)`, so every file is independently runnable.
+SAS global state is emulated explicitly through the parquet datastore: each
+generated `.py` reads inputs via `datastore.load("<dataset_id>")` and writes via
+`datastore.save("<dataset_id>", df)`, so every file is independently runnable
+(parquet, with a pickle fallback if `pyarrow` is unavailable).
+
+The datastore is **scope-aware**. Under the **orchestrator** (isolated mode) a
+`WORK`/temporary dataset is scoped per program (`work/_work/<program>/`) while
+permanent librefs and `file:` inputs are shared (`work/_shared/`) — this is the
+WORK-isolation model above. The translator's per-file verification uses the default
+**flat** mode (one root), since it runs each file independently.
 
 ## 8. Tests
 
-Offline; the LLM is faked, so tests **never call Azure**:
+Offline; the LLM is faked and the orchestrator runs synthetic mini-codebases, so
+tests **never call Azure**:
 
 ```bash
-python -m pytest -q          # parsing, inventory, graph, translator, config, datastore
+python -m pytest -q   # parsing, inventory, graph, translator, orchestrator, config, datastore
 ```
 
 ## 9. Conventions (`CLAUDE.md` §9)
 
 Python 3.11+, pandas target, parquet intermediates, type hints everywhere,
 NumPy-style docstrings, dataclasses for artifacts, **secrets in `.env` only**. Each
-`built/` file keeps its original SAS as a header comment block (audit/traceability
-— financial-sector work).
+`built/` file carries a **slim provenance header** (source `.sas` path, node ids,
+source **sha256**, generated-at) — the verbatim SAS is not embedded; the `.sas`
+remains the system of record. Generated modules use **only classic libraries**
+(`pandas`, `numpy`, stdlib, `sas2py.datastore`), enforced by a translator-side
+import allowlist + syntax check.
 
 ## Repository layout (`CLAUDE.md` §8)
 

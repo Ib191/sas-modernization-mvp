@@ -33,6 +33,16 @@ OPEN QUESTION: v1 halt is coarse — the first unrecoverable failure stops ALL
 further verification. A finer policy would skip only the failed program's
 downstream dependents (via ``graph.json`` depends_on) and keep verifying
 independent branches.
+
+OPEN QUESTION: the Stage 4 orchestrator (``sas2py.stages.orchestrator``) is now the
+**canonical pipeline executor** and persists outputs; it supersedes this stage's
+in-order run-driver. This stage's per-file run/debug loop is retained only as
+*translation verification* (does the module run in isolation) + LLM repair — it
+runs each file in the shared run harness in FLAT (non-isolated) datastore mode and
+does NOT model per-program WORK isolation or cross-program lineage. A cleaner split
+would make the translator translate + statically validate only, moving all
+execution to the orchestrator and runtime repair to the Debugger (§3.6); kept as-is
+here so LLM repair has a home until the Debugger lands.
 """
 
 from __future__ import annotations

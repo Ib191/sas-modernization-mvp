@@ -17,12 +17,12 @@ from pathlib import Path
 
 from sas2py.stages import graph as graph_stage
 from sas2py.stages import inventory as inventory_stage
+from sas2py.stages import orchestrator as orchestrator_stage
 from sas2py.stages import translator as translator_stage
 
 logger = logging.getLogger(__name__)
 
 _NOT_IMPLEMENTED = (
-    "run",
     "validate",
     "debug",
 )
@@ -55,6 +55,17 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--no-run", action="store_true")
     tr.add_argument("--smoke-test", action="store_true")
     tr.set_defaults(func=cmd_translate)
+
+    rn = sub.add_parser("run", help="Stage 4 — orchestrate the translated pipeline.")
+    rn.add_argument("--codebase-folder", required=True, type=Path)
+    rn.add_argument("--output-dir", type=Path, default=Path("output"))
+    rn.add_argument("--built-dir", type=Path, default=Path("built"))
+    rn.add_argument("--jobs", type=int, default=1)
+    rn.add_argument("--resume", action="store_true")
+    rn.add_argument("--from", dest="from_program", type=str, default=None)
+    rn.add_argument("--only", nargs="+", type=str, default=None)
+    rn.add_argument("--clean", action="store_true")
+    rn.set_defaults(func=cmd_run)
 
     for name in _NOT_IMPLEMENTED:
         p = sub.add_parser(name, help=f"Stage not yet implemented ({name}).")
@@ -114,6 +125,28 @@ def cmd_translate(args: argparse.Namespace) -> int:
     if args.smoke_test:
         argv.append("--smoke-test")
     return translator_stage.main(argv)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Run Stage 4 (orchestrator) — see :mod:`sas2py.stages.orchestrator`."""
+    if not args.codebase_folder.is_dir():
+        logger.error("--codebase-folder is not a directory: %s", args.codebase_folder)
+        return 2
+    try:
+        report = orchestrator_stage.run_orchestration(
+            args.codebase_folder, args.output_dir, args.built_dir,
+            jobs=args.jobs, resume=args.resume, from_program=args.from_program,
+            only=args.only, clean=args.clean,
+        )
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        return 2
+    print(
+        f"run: {dict(sorted(report.by_status().items()))} · "
+        f"{len(report.candidate_outputs)} candidate outputs → "
+        f"{args.output_dir}/run_report.md"
+    )
+    return 0
 
 
 def _make_not_implemented(stage: str):
