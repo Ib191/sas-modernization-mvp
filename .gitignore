@@ -23,4 +23,6 @@ workspace/**
 !workspace/
 !workspace/**/
 !workspace/**/.gitkeep
+output/**
+built/**
 
