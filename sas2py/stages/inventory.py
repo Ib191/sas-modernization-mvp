@@ -205,10 +205,10 @@ def build_inventory(codebase_folder: Path) -> Inventory:
 
     programs = [pf.program for pf in parsed]
     procs = [proc for pf in parsed for proc in pf.procs]
-    macros = _dedup_macros([m for pf in parsed for m in pf.macros])
+    macros = _resolve_macro_identities([m for pf in parsed for m in pf.macros])
     librefs = {k: v for pf in parsed for k, v in pf.librefs.items()}
 
-    _resolve_macro_calls(programs, {m.id for m in macros})
+    _resolve_macro_calls(programs, macros)
     datasets = _aggregate_datasets(procs)
     columns = _infer_all_columns(datasets, root, librefs)
 
@@ -226,22 +226,59 @@ def build_inventory(codebase_folder: Path) -> Inventory:
     return inv
 
 
-def _dedup_macros(macros: list[MacroNode]) -> list[MacroNode]:
-    """Keep the first definition of each macro id (names are global in SAS)."""
-    seen: dict[str, MacroNode] = {}
+def _resolve_macro_identities(macros: list[MacroNode]) -> list[MacroNode]:
+    """Assign unique ids to macros, keeping ``macro::<name>`` unless it collides.
+
+    SAS macro names are session-global, but an *arbitrary* codebase may be a set of
+    independent programs that each define a different macro of the same name. When a
+    name is defined in more than one program, each definition is disambiguated as
+    ``macro::<name>::<program_key>`` rather than silently dropping all but the first
+    (DEFECT-3). A same-file redefinition keeps the first.
+    """
+    by_id: dict[str, list[MacroNode]] = {}
     for m in macros:
-        seen.setdefault(m.id, m)
-    return list(seen.values())
+        by_id.setdefault(m.id, []).append(m)
+
+    result: list[MacroNode] = []
+    for mid, group in by_id.items():
+        programs: list[str] = []
+        for m in group:
+            if m.program not in programs:
+                programs.append(m.program)
+        if len(programs) <= 1:  # unique name, or redefined in the same file
+            result.append(group[0])
+            continue
+        seen: set[str] = set()  # one node per defining program, program-scoped id
+        for m in group:
+            if m.program in seen:
+                continue
+            seen.add(m.program)
+            m.id = f"{mid}::{m.program.split(':', 1)[1]}"
+            result.append(m)
+    return result
 
 
-def _resolve_macro_calls(programs: list[ProgramNode], macro_ids: set[str]) -> None:
-    """Fill ``macro_id`` for each call; flag programs that call undefined macros."""
+def _resolve_macro_calls(programs: list[ProgramNode], macros: list[MacroNode]) -> None:
+    """Fill ``macro_id`` for each call; flag programs that call undefined macros.
+
+    A call resolves to a macro defined in the SAME program first (handling
+    same-name macros across files, DEFECT-3); else to the unique macro of that
+    name; else it is left unresolved and the program is flagged.
+    """
+    resolver: dict[str, list[MacroNode]] = {}
+    for m in macros:
+        name = m.id[len("macro::") :].split("::", 1)[0].lower()
+        resolver.setdefault(name, []).append(m)
+
     for prog in programs:
         undefined = False
         for call in prog.calls:
-            candidate = f"macro::{call.name}"
-            if candidate in macro_ids:
-                call.macro_id = candidate
+            candidates = resolver.get(call.name.lower(), [])
+            same_file = [m for m in candidates if m.program == prog.id]
+            if same_file:
+                call.macro_id = same_file[0].id
+            elif len(candidates) == 1:
+                call.macro_id = candidates[0].id
             else:
                 call.macro_id = None
                 undefined = True

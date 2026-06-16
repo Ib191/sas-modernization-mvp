@@ -405,6 +405,7 @@ GRAPH_EDGE_KINDS: tuple[str, ...] = ("reads", "writes", "calls", "depends_on")
 GRAPH_FLAG_KINDS: tuple[str, ...] = (
     "undefined_macro_call",
     "ambiguous_writer",
+    "work_aliasing",
     "cycle",
 )
 
@@ -466,6 +467,11 @@ class DatasetLineage:
     ambiguous_writer
         ``True`` when more than one *program* writes this dataset, so lineage is
         non-deterministic and a human must resolve it (CLAUDE.md §11).
+    work_aliasing
+        ``True`` when this is a WORK dataset written by more than one program —
+        the signature of independent programs reusing a temp name (per-session
+        WORK), *not* a real shared producer. Such datasets do NOT bridge programs
+        in the derived ``depends_on`` (flow-scoped WORK; DEFECT-5).
     """
 
     produced_by: list[str] = field(default_factory=list)
@@ -473,6 +479,7 @@ class DatasetLineage:
     writer_programs: list[str] = field(default_factory=list)
     reader_programs: list[str] = field(default_factory=list)
     ambiguous_writer: bool = False
+    work_aliasing: bool = False
 
 
 @dataclass

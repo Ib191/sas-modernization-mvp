@@ -3,12 +3,20 @@
 # This file is parsed into the `Config` dataclass in sas2py/config.py.
 
 # --- LLM settings (used by the translator + debugger stages) -----------------
+# Azure-hosted Anthropic /messages endpoint. The API key lives ONLY in .env
+# (ANTHROPIC_AZURE_API_KEY) — never here (CLAUDE.md §9, §11). The exact auth
+# header and whether body "model" must be the deployment name are verified by
+# `python -m sas2py translate --smoke-test`.
 llm:
-  # Default to the latest, most capable Claude model for translation fidelity.
-  model: "claude-opus-4-8"
-  temperature: 0.0          # deterministic translation is preferred
-  max_tokens: 8192
-  # Provider is implicit (Anthropic) for v1; see OPEN QUESTION in llm/client.py.
+  provider: azure_anthropic
+  base_url: https://aif-be-demo.services.ai.azure.com/anthropic/v1/messages
+  deployment: jlhoest-claude-opus-4-7
+  model: jlhoest-claude-opus-4-7      # request body "model"; verified by smoke test
+  anthropic_version: "2023-06-01"
+  auth_header: x-api-key              # verified by smoke test (api-key 401s here)
+  temperature: 0.0                    # deterministic translation is preferred
+  send_temperature: false             # this deployment deprecates `temperature`
+  max_tokens: 8000
 
 # --- Target translation settings ---------------------------------------------
 target:

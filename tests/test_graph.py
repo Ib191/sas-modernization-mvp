@@ -133,23 +133,65 @@ def test_reads_and_writes_edges_point_at_proc_and_dataset():
 # --- fan-in: multiple writers -> ambiguous_writer ----------------------------
 
 
-def test_multiple_writers_flag_ambiguous():
+def test_multiple_writers_of_permanent_dataset_flag_ambiguous():
+    # A PERMANENT (libref) dataset written by two programs is genuinely ambiguous:
+    # lineage is non-deterministic, so it is flagged AND still bridges programs.
     nodes = [
         _program("PROGRAM:a"),
         _program("PROGRAM:b"),
         _program("PROGRAM:c"),
-        _proc("a::b1", "PROGRAM:a", writes=["work.shared"]),
-        _proc("b::b1", "PROGRAM:b", writes=["work.shared"]),
-        _proc("c::b1", "PROGRAM:c", reads=["work.shared"]),
-        _dataset("work.shared"),
+        _proc("a::b1", "PROGRAM:a", writes=["lib.shared"]),
+        _proc("b::b1", "PROGRAM:b", writes=["lib.shared"]),
+        _proc("c::b1", "PROGRAM:c", reads=["lib.shared"]),
+        _dataset("lib.shared"),
     ]
     g = _build(nodes)
-    assert g.dataset_lineage["work.shared"].ambiguous_writer is True
+    assert g.dataset_lineage["lib.shared"].ambiguous_writer is True
+    assert g.dataset_lineage["lib.shared"].work_aliasing is False
     amb = [f for f in g.flags if f.kind == "ambiguous_writer"]
     assert len(amb) == 1
-    assert amb[0].detail == {"dataset": "work.shared", "writers": ["PROGRAM:a", "PROGRAM:b"]}
+    assert amb[0].detail == {"dataset": "lib.shared", "writers": ["PROGRAM:a", "PROGRAM:b"]}
     # the consumer depends on BOTH producers
     assert set(_edges(g, "depends_on")) == {("PROGRAM:c", "PROGRAM:a"), ("PROGRAM:c", "PROGRAM:b")}
+
+
+def test_multiple_writers_of_work_dataset_are_aliasing_not_lineage():
+    # The SAME WORK name written by independent programs is per-session aliasing,
+    # NOT a shared producer (flow-scoped WORK, DEFECT-5): flagged work_aliasing and
+    # producing NO cross-program depends_on.
+    nodes = [
+        _program("PROGRAM:a"),
+        _program("PROGRAM:b"),
+        _program("PROGRAM:c"),
+        _proc("a::b1", "PROGRAM:a", writes=["work.tmp"]),
+        _proc("b::b1", "PROGRAM:b", writes=["work.tmp"]),
+        _proc("c::b1", "PROGRAM:c", reads=["work.tmp"]),
+        _dataset("work.tmp"),
+    ]
+    g = _build(nodes)
+    lin = g.dataset_lineage["work.tmp"]
+    assert lin.work_aliasing is True
+    assert lin.ambiguous_writer is False
+    assert [f.kind for f in g.flags if f.kind == "work_aliasing"] == ["work_aliasing"]
+    assert [f for f in g.flags if f.kind == "ambiguous_writer"] == []
+    assert _edges(g, "depends_on") == []  # no fabricated cross-program lineage
+
+
+def test_unique_producer_work_dataset_still_bridges_programs():
+    # A WORK dataset with a SINGLE producer is a real handoff (e.g. a sequential
+    # pipeline) and must still create a depends_on edge.
+    nodes = [
+        _program("PROGRAM:prep"),
+        _program("PROGRAM:report"),
+        _proc("prep::b1", "PROGRAM:prep", reads=["lib.src"], writes=["work.clean"]),
+        _proc("report::b1", "PROGRAM:report", reads=["work.clean"], writes=["lib.out"]),
+        _dataset("lib.src"),
+        _dataset("work.clean"),
+        _dataset("lib.out"),
+    ]
+    g = _build(nodes)
+    assert g.dataset_lineage["work.clean"].work_aliasing is False
+    assert _edges(g, "depends_on") == [("PROGRAM:report", "PROGRAM:prep")]
 
 
 # --- undefined macro call ----------------------------------------------------

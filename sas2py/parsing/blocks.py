@@ -26,8 +26,23 @@ import re
 from sas2py.models import DataRef, ProcNode, SourceSpan
 from sas2py.parsing.tokenizer import LineMap, Statement
 
-_SPECIAL_DATASETS: frozenset[str] = frozenset({"_null_", "_data_", "_last_"})
+# ``_NULL_`` (no output) and ``_DATA_`` (auto-named) are not real datasets and are
+# dropped; ``_LAST_`` IS meaningful (the most recently created dataset) and is kept
+# as a sentinel to be resolved against the program's running last output (§5).
+_SPECIAL_DATASETS: frozenset[str] = frozenset({"_null_", "_data_"})
+_LAST_SENTINEL: str = "work._last_"
 _INPUT_KEYWORDS: frozenset[str] = frozenset({"set", "merge", "update", "modify"})
+
+# PROCs that do NOT read a dataset by default, so an absent ``data=`` is not an
+# implicit ``_LAST_`` read (they are library-, file-, or catalog-oriented).
+_NON_CONSUMING_PROCS: frozenset[str] = frozenset(
+    {
+        "format", "printto", "options", "goptions", "datasets", "catalog",
+        "template", "sql", "import", "export", "xcopy", "copy", "cport", "cimport",
+    }
+)
+# PROCs whose ``in=``/``out=`` name LIBRARIES, not datasets (PROC XCOPY/COPY/…).
+_LIBRARY_PROCS: frozenset[str] = frozenset({"xcopy", "copy", "cport", "cimport"})
 _DATALINES: frozenset[str] = frozenset(
     {"datalines", "cards", "lines", "datalines4", "cards4", "lines4"}
 )
@@ -35,6 +50,10 @@ _FILE_SKIP: frozenset[str] = frozenset({"log", "print"})
 
 _PROC_NAME_RE = re.compile(r"\s*proc\s+(\w+)", re.IGNORECASE)
 _DS_TOKEN_RE = re.compile(r"^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)?$")
+# A macro-variable reference is ``&`` immediately followed by a name char. This
+# distinguishes ``&dsn`` (a macro-driven NAME) from ``&`` used as the logical-AND
+# operator inside a ``where=(... & ...)`` expression (DEFECT-6).
+_MACROVAR_RE = re.compile(r"&[A-Za-z_]")
 _NESTED_PARENS_RE = re.compile(r"\([^()]*\)")
 _DATA_OPT_RE = re.compile(r"\bdata\s*=\s*([A-Za-z_][\w.]*)", re.IGNORECASE)
 _OUT_OPT_RE = re.compile(r"\bout\s*=\s*([A-Za-z_][\w.]*)", re.IGNORECASE)
@@ -115,14 +134,20 @@ def _after_keyword(masked: str, keyword: str) -> str:
 
 
 def _parse_dataset_tokens(after: str) -> tuple[list[str], bool]:
-    """Parse a whitespace/comma-separated dataset list, returning ``(ids, dynamic)``."""
-    dynamic = "&" in after
-    cleaned = _strip_parens(after)
+    """Parse a whitespace/comma-separated dataset list, returning ``(ids, dynamic)``.
+
+    Dynamic detection looks for a macro-variable reference (``&name``) only in the
+    dataset NAMES — i.e. after dropping ``(where=/keep=)`` option payloads — so a
+    ``&`` used as the logical-AND operator inside an option does not falsely mark
+    the step as macro-generated (DEFECT-6).
+    """
+    cleaned = _strip_parens(after)  # drop option payloads (where=/keep=/...) first
+    dynamic = bool(_MACROVAR_RE.search(cleaned))
     ids: list[str] = []
     for raw in re.split(r"[\s,]+", cleaned.strip()):
         if not raw:
             continue
-        if "&" in raw:
+        if _MACROVAR_RE.search(raw):  # a macro-driven dataset NAME (e.g. &dsn)
             dynamic = True
             continue
         if raw.lower() in _SPECIAL_DATASETS:
@@ -165,11 +190,29 @@ def _parse_sql_refs(sql_text: str) -> tuple[list[str], list[str]]:
     return [normalize_ds_id(r) for r in reads], [normalize_ds_id(w) for w in writes]
 
 
+# --- ODS OUTPUT dataset detection (CLAUDE.md §5: PROC output objects) ---------
+# `ods output <obj>=<ds> [<obj>=<ds> ...];` materializes PROC result objects as
+# datasets. The statement may sit INSIDE the proc step or at the top level just
+# BEFORE it; either way the created datasets are writes of that proc step.
+
+_ODS_OUTPUT_RE = re.compile(r"\s*ods\s+output\b(.*)", re.IGNORECASE | re.DOTALL)
+_ODS_TARGET_RE = re.compile(r"=\s*([A-Za-z_][\w.]*)")
+
+
+def _parse_ods_output(masked: str) -> list[str]:
+    """Return the dataset ids created by an ``ods output`` statement (else [])."""
+    m = _ODS_OUTPUT_RE.match(masked)
+    if not m:
+        return []
+    body = _strip_parens(m.group(1))  # drop (keep=/where=) option payloads
+    return [normalize_ds_id(t) for t in _ODS_TARGET_RE.findall(body)]
+
+
 # --- step segmentation -------------------------------------------------------
 
 
 class _OpenStep:
-    __slots__ = ("proc_kind", "proc_name", "start", "stmts", "last_end")
+    __slots__ = ("proc_kind", "proc_name", "start", "stmts", "last_end", "ods_writes")
 
     def __init__(self, proc_kind: str, proc_name: str | None, start: int) -> None:
         self.proc_kind = proc_kind
@@ -177,6 +220,9 @@ class _OpenStep:
         self.start = start
         self.stmts: list[Statement] = []
         self.last_end = start
+        # Datasets created by `ods output name=ds` directed at THIS step (either an
+        # in-step `ods output` or a top-level one preceding the step). CLAUDE.md §5.
+        self.ods_writes: list[str] = []
 
 
 def extract_blocks(
@@ -215,12 +261,23 @@ def extract_blocks(
     in_macro = lambda off: any(a <= off < b for (a, b) in macro_regions)  # noqa: E731
     procs: list[ProcNode] = []
     current: _OpenStep | None = None
+    pending_ods: list[str] = []  # `ods output` writes awaiting the next proc step
+    last_dataset: str | None = None  # the running SAS `_LAST_` (most recent output)
     index = 0
 
     def close(step: _OpenStep, end_offset: int) -> None:
-        nonlocal index
+        nonlocal index, last_dataset
         index += 1
         reads, writes, dynamic = _extract_step_refs(step, filerefs)
+        if step.ods_writes:
+            writes = _dedup(writes + step.ods_writes)
+        # Resolve the `_LAST_` sentinel (implicit/explicit) against the dataset
+        # most recently created BEFORE this step (CLAUDE.md §5).
+        reads, r_unres = _resolve_last(reads, last_dataset)
+        writes, w_unres = _resolve_last(writes, last_dataset)
+        flags = ["dynamic_codegen"] if dynamic else []
+        if (r_unres or w_unres) and "io_undetermined" not in flags:
+            flags.append("io_undetermined")
         start_line = line_map.line_of(step.start)
         end_line = line_map.line_of(end_offset)
         source = SourceSpan(
@@ -238,9 +295,12 @@ def extract_blocks(
                 source=source,
                 reads=[DataRef(dataset_id=i) for i in reads],
                 writes=[DataRef(dataset_id=i) for i in writes],
-                flags=["dynamic_codegen"] if dynamic else [],
+                flags=flags,
             )
         )
+        primary = _primary_output(writes)
+        if primary is not None:
+            last_dataset = primary
 
     for st in statements:
         if in_macro(st.start):
@@ -250,6 +310,8 @@ def extract_blocks(
             if current:
                 close(current, current.last_end)
             current = _OpenStep("data", None, st.start)
+            current.ods_writes = pending_ods
+            pending_ods = []
             current.stmts.append(st)
             current.last_end = st.end
         elif fw == "proc":
@@ -257,12 +319,22 @@ def extract_blocks(
                 close(current, current.last_end)
             m = _PROC_NAME_RE.match(st.masked)
             current = _OpenStep("proc", m.group(1).lower() if m else None, st.start)
+            current.ods_writes = pending_ods
+            pending_ods = []
             current.stmts.append(st)
             current.last_end = st.end
         elif fw in ("run", "quit"):
             if current:
                 close(current, st.end)
                 current = None
+        elif fw == "ods":
+            targets = _parse_ods_output(st.masked)
+            if current is not None:
+                current.stmts.append(st)
+                current.last_end = st.end
+                current.ods_writes = _dedup(current.ods_writes + targets)
+            elif targets:
+                pending_ods = _dedup(pending_ods + targets)
         else:
             if current:
                 current.stmts.append(st)
@@ -308,13 +380,16 @@ def _extract_step_refs(
                 if ext:
                     writes.append(ext)
     else:  # PROC block
-        for st in step.stmts:
-            for tok in _DATA_OPT_RE.findall(st.masked):
-                reads.append(normalize_ds_id(tok))
-            for tok in _OUT_OPT_RE.findall(st.masked):
-                writes.append(normalize_ds_id(tok))
-            if _DYN_OPT_RE.search(st.masked):
-                dynamic = True
+        # PROC XCOPY/COPY/… address LIBRARIES via in=/out=, not datasets — skip the
+        # generic data=/out= scan so out=WORK is not misread as a dataset (DEFECT-4).
+        if step.proc_name not in _LIBRARY_PROCS:
+            for st in step.stmts:
+                for tok in _DATA_OPT_RE.findall(st.masked):
+                    reads.append(normalize_ds_id(tok))
+                for tok in _OUT_OPT_RE.findall(st.masked):
+                    writes.append(normalize_ds_id(tok))
+                if _DYN_OPT_RE.search(st.masked):
+                    dynamic = True
         if step.proc_name == "sql":
             sql_text = "\n".join(s.masked for s in step.stmts)
             r, w = _parse_sql_refs(sql_text)
@@ -331,7 +406,44 @@ def _extract_step_refs(
                 if path:
                     writes.append(_ext_id(path))
 
+        # A data-consuming PROC with no explicit input reads the running `_LAST_`
+        # dataset (CLAUDE.md §5); inject the sentinel for later resolution.
+        if (
+            not reads
+            and step.proc_name is not None
+            and step.proc_name not in _NON_CONSUMING_PROCS
+        ):
+            reads.append(_LAST_SENTINEL)
+        # `proc sort` with no out= sorts its input IN PLACE (reads AND writes it).
+        if step.proc_name == "sort" and reads and not writes:
+            writes = list(reads)
+
     return _dedup(reads), _dedup(writes), dynamic
+
+
+def _resolve_last(ids: list[str], last_dataset: str | None) -> tuple[list[str], bool]:
+    """Resolve the ``_LAST_`` sentinel to the running last dataset.
+
+    Returns ``(resolved_ids, had_unresolved)``; an unresolved ``_LAST_`` (no prior
+    output) is dropped and signals an ``io_undetermined`` flag.
+    """
+    out: list[str] = []
+    unresolved = False
+    for i in ids:
+        if i == _LAST_SENTINEL:
+            if last_dataset:
+                out.append(last_dataset)
+            else:
+                unresolved = True
+        else:
+            out.append(i)
+    return _dedup(out), unresolved
+
+
+def _primary_output(writes: list[str]) -> str | None:
+    """The most recently created SAS dataset among ``writes`` (the new ``_LAST_``)."""
+    sas = [w for w in writes if not w.startswith("file:")]
+    return sas[-1] if sas else None
 
 
 _OPT_PATH_RE = {

@@ -30,18 +30,40 @@ from pathlib import Path
 class LLMSettings:
     """LLM parameters for the translator/debugger (CLAUDE.md §9, llm/client.py).
 
+    Covers the Azure-hosted Anthropic ``/messages`` endpoint used in v1. The exact
+    Azure auth header and whether the request body ``model`` must be the deployment
+    name are *uncertain* and therefore configurable — verified by the client's
+    ``--smoke-test`` (see :mod:`sas2py.llm.client`).
+
     Attributes
     ----------
+    provider
+        Provider key (``"azure_anthropic"`` for v1).
+    base_url
+        Full ``/messages`` endpoint URL.
+    deployment
+        Azure deployment name.
     model
-        Model identifier (default: latest capable Claude model).
+        Value sent as the request body ``model`` (defaults to ``deployment``).
+    anthropic_version
+        ``anthropic-version`` header value.
+    auth_header
+        Header carrying the API key (``"api-key"``; falls back to ``"x-api-key"``
+        on 401 during the smoke test).
     temperature
         Sampling temperature; ``0.0`` for deterministic translation.
     max_tokens
         Output token cap per request.
     """
 
+    provider: str = "azure_anthropic"
+    base_url: str = ""
+    deployment: str = ""
     model: str = "claude-opus-4-8"
+    anthropic_version: str = "2023-06-01"
+    auth_header: str = "api-key"
     temperature: float = 0.0
+    send_temperature: bool = True
     max_tokens: int = 8192
 
 
@@ -158,17 +180,123 @@ class Secrets:
 
     Attributes
     ----------
+    azure_api_key
+        Key for the Azure-hosted Anthropic endpoint (``ANTHROPIC_AZURE_API_KEY``);
+        required before any LLM-backed stage (translator, debugger) runs.
     anthropic_api_key
-        Key for the default LLM provider; required before any LLM-backed stage
-        (translator, debugger) runs.
+        Direct-Anthropic key (``ANTHROPIC_API_KEY``), kept for back-compat.
     """
 
+    azure_api_key: str | None = None
     anthropic_api_key: str | None = None
 
+    @property
+    def llm_api_key(self) -> str | None:
+        """The key to use for the configured provider (Azure preferred)."""
+        return self.azure_api_key or self.anthropic_api_key
+
 
 # ---------------------------------------------------------------------------
-# Loading (stubbed — I/O + parsing logic deferred)
+# Loading — dependency-free (the conda env carries only pandas, so we parse the
+# small, fixed-shape config.yaml and .env ourselves rather than require pyyaml /
+# python-dotenv).
 # ---------------------------------------------------------------------------
+
+# Keys that must never appear in config/ (secrets belong in .env — CLAUDE.md §11).
+_FORBIDDEN_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"api_key", "anthropic_api_key", "anthropic_azure_api_key", "azure_api_key", "secret"}
+)
+
+
+def _coerce_scalar(raw: str) -> object:
+    """Coerce a YAML scalar string to bool / int / float / None / str."""
+    s = raw.strip()
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return s[1:-1]
+    low = s.lower()
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    if low in ("null", "~", ""):
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)  # handles 1.0e-9 style
+    except ValueError:
+        return s
+
+
+def _strip_inline_comment(value: str) -> str:
+    """Drop a ``# ...`` inline comment that is not inside quotes."""
+    in_single = in_double = False
+    for i, ch in enumerate(value):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if i == 0 or value[i - 1].isspace():
+                return value[:i]
+    return value
+
+
+def parse_simple_yaml(text: str) -> dict[str, object]:
+    """Parse the indentation-nested map subset of YAML used by ``config.yaml``.
+
+    Supports nested mappings (2-space indent), scalar coercion, ``#`` comments and
+    inline comments, and quoted strings. Lists and multi-line scalars are *not*
+    supported (and not used by ``config.yaml``).
+
+    Parameters
+    ----------
+    text
+        YAML document text.
+
+    Returns
+    -------
+    dict
+        Nested ``dict`` of plain Python scalars.
+
+    Raises
+    ------
+    ValueError
+        On inconsistent indentation that cannot be resolved to a parent.
+    """
+    root: dict[str, object] = {}
+    # Stack of (indent, mapping) frames; root has indent -1.
+    stack: list[tuple[int, dict[str, object]]] = [(-1, root)]
+    for lineno, rawline in enumerate(text.splitlines(), start=1):
+        line = rawline.rstrip()
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if ":" not in stripped:
+            raise ValueError(f"config.yaml line {lineno}: expected 'key: value'")
+        key, _, rest = stripped.partition(":")
+        key = key.strip()
+        value = _strip_inline_comment(rest).strip()
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if not stack:
+            raise ValueError(f"config.yaml line {lineno}: bad indentation")
+        parent = stack[-1][1]
+        if value == "":  # opens a nested mapping
+            child: dict[str, object] = {}
+            parent[key] = child
+            stack.append((indent, child))
+        else:
+            parent[key] = _coerce_scalar(value)
+    return root
+
+
+def _section(data: dict[str, object], name: str) -> dict[str, object]:
+    sec = data.get(name)
+    return sec if isinstance(sec, dict) else {}
 
 
 def load_config(config_path: Path, repo_root: Path | None = None) -> Config:
@@ -192,12 +320,92 @@ def load_config(config_path: Path, repo_root: Path | None = None) -> Config:
     FileNotFoundError
         If ``config_path`` does not exist.
     ValueError
-        If the YAML is malformed or contains a key under a secret name (guard
-        against secrets leaking into ``config/`` — CLAUDE.md §11).
-    NotImplementedError
-        Always, in Phase 0.
+        If the YAML contains a key under a secret name (guard against secrets
+        leaking into ``config/`` — CLAUDE.md §11).
     """
-    raise NotImplementedError("# TODO(phase 1): parse YAML, resolve paths")
+    if not config_path.is_file():
+        raise FileNotFoundError(f"config not found: {config_path}")
+    root = repo_root or config_path.parent.parent
+    data = parse_simple_yaml(config_path.read_text(encoding="utf-8"))
+
+    _guard_no_secrets(data)
+
+    llm = _section(data, "llm")
+    deployment = str(llm.get("deployment", "") or "")
+    llm_settings = LLMSettings(
+        provider=str(llm.get("provider", "azure_anthropic")),
+        base_url=str(llm.get("base_url", "") or ""),
+        deployment=deployment,
+        model=str(llm.get("model", deployment) or deployment or "claude-opus-4-8"),
+        anthropic_version=str(llm.get("anthropic_version", "2023-06-01")),
+        auth_header=str(llm.get("auth_header", "api-key")),
+        temperature=float(llm.get("temperature", 0.0)),  # type: ignore[arg-type]
+        send_temperature=bool(llm.get("send_temperature", True)),
+        max_tokens=int(llm.get("max_tokens", 8192)),  # type: ignore[arg-type]
+    )
+
+    target = _section(data, "target")
+    target_settings = TargetSettings(
+        library=str(target.get("library", "pandas")),
+        use_duckdb_for_sql=bool(target.get("use_duckdb_for_sql", False)),
+    )
+
+    tol = _section(data, "tolerances")
+    tolerances = Tolerances(
+        float_rtol=float(tol.get("float_rtol", 1.0e-9)),  # type: ignore[arg-type]
+        float_atol=float(tol.get("float_atol", 1.0e-12)),  # type: ignore[arg-type]
+        treat_missing_as_equal=bool(tol.get("treat_missing_as_equal", True)),
+        strip_trailing_blanks=bool(tol.get("strip_trailing_blanks", True)),
+        case_sensitive_char=bool(tol.get("case_sensitive_char", True)),
+    )
+
+    att = _section(data, "attempts")
+    attempts = AttemptLimits(per_file_limit=int(att.get("per_file_limit", 5)))  # type: ignore[arg-type]
+
+    orch = _section(data, "orchestrator")
+    orchestrator = OrchestratorSettings(
+        max_parallelism=int(orch.get("max_parallelism", 4)),  # type: ignore[arg-type]
+        fail_fast=bool(orch.get("fail_fast", False)),
+    )
+
+    paths = _resolve_paths(_section(data, "paths"), root)
+
+    return Config(
+        llm=llm_settings,
+        target=target_settings,
+        tolerances=tolerances,
+        attempts=attempts,
+        orchestrator=orchestrator,
+        paths=paths,
+    )
+
+
+def _guard_no_secrets(data: dict[str, object]) -> None:
+    """Raise if any (possibly nested) key looks like a secret (CLAUDE.md §11)."""
+    for key, value in data.items():
+        if key.lower() in _FORBIDDEN_CONFIG_KEYS:
+            raise ValueError(f"secret-like key '{key}' must live in .env, not config/")
+        if isinstance(value, dict):
+            _guard_no_secrets(value)
+
+
+def _resolve_paths(paths: dict[str, object], root: Path) -> Paths | None:
+    if not paths:
+        return None
+
+    def _abs(key: str, default: str) -> Path:
+        raw = str(paths.get(key, default))
+        p = Path(raw)
+        return p if p.is_absolute() else (root / p)
+
+    return Paths(
+        sas_src=_abs("sas_src", "workspace/sas_src"),
+        input=_abs("input", "workspace/input"),
+        expected=_abs("expected", "workspace/expected"),
+        built=_abs("built", "workspace/built"),
+        work=_abs("work", "workspace/work"),
+        output=_abs("output", "workspace/output"),
+    )
 
 
 def load_secrets(env_path: Path | None = None) -> Secrets:
@@ -213,10 +421,37 @@ def load_secrets(env_path: Path | None = None) -> Secrets:
     -------
     Secrets
         Secret values; fields are ``None`` when unset.
-
-    Raises
-    ------
-    NotImplementedError
-        Always, in Phase 0.
     """
-    raise NotImplementedError("# TODO(phase 1): read .env via python-dotenv")
+    env: dict[str, str] = {}
+    if env_path is not None and env_path.is_file():
+        env = _parse_dotenv(env_path.read_text(encoding="utf-8"))
+
+    import os
+
+    def _get(name: str) -> str | None:
+        return os.environ.get(name) or env.get(name) or None
+
+    return Secrets(
+        azure_api_key=_get("ANTHROPIC_AZURE_API_KEY"),
+        anthropic_api_key=_get("ANTHROPIC_API_KEY"),
+    )
+
+
+def _parse_dotenv(text: str) -> dict[str, str]:
+    """Parse ``KEY=value`` lines from a ``.env`` file (quotes/optional ``export``)."""
+    out: dict[str, str] = {}
+    for rawline in text.splitlines():
+        line = rawline.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :]
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip()
+        if (val.startswith('"') and val.endswith('"')) or (
+            val.startswith("'") and val.endswith("'")
+        ):
+            val = val[1:-1]
+        out[key] = val
+    return out

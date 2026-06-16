@@ -17,11 +17,11 @@ from pathlib import Path
 
 from sas2py.stages import graph as graph_stage
 from sas2py.stages import inventory as inventory_stage
+from sas2py.stages import translator as translator_stage
 
 logger = logging.getLogger(__name__)
 
 _NOT_IMPLEMENTED = (
-    "translate",
     "run",
     "validate",
     "debug",
@@ -46,6 +46,15 @@ def build_parser() -> argparse.ArgumentParser:
     gr.add_argument("--output-dir", type=Path, default=Path("output"))
     gr.add_argument("--program", type=str, default=None)
     gr.set_defaults(func=cmd_graph)
+
+    tr = sub.add_parser("translate", help="Stage 3 — translate SAS to runnable Python.")
+    tr.add_argument("--codebase-folder", type=Path, default=None)
+    tr.add_argument("--output-dir", type=Path, default=Path("output"))
+    tr.add_argument("--built-dir", type=Path, default=Path("built"))
+    tr.add_argument("--max-attempts", type=int, default=5)
+    tr.add_argument("--no-run", action="store_true")
+    tr.add_argument("--smoke-test", action="store_true")
+    tr.set_defaults(func=cmd_translate)
 
     for name in _NOT_IMPLEMENTED:
         p = sub.add_parser(name, help=f"Stage not yet implemented ({name}).")
@@ -89,6 +98,22 @@ def cmd_graph(args: argparse.Namespace) -> int:
         f"{args.output_dir}/graph.json"
     )
     return 0
+
+
+def cmd_translate(args: argparse.Namespace) -> int:
+    """Run Stage 3 (translator) — delegates to :func:`sas2py.stages.translator.main`."""
+    argv = [
+        "--output-dir", str(args.output_dir),
+        "--built-dir", str(args.built_dir),
+        "--max-attempts", str(args.max_attempts),
+    ]
+    if args.codebase_folder is not None:
+        argv += ["--codebase-folder", str(args.codebase_folder)]
+    if args.no_run:
+        argv.append("--no-run")
+    if args.smoke_test:
+        argv.append("--smoke-test")
+    return translator_stage.main(argv)
 
 
 def _make_not_implemented(stage: str):

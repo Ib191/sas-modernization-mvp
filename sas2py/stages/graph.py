@@ -245,18 +245,32 @@ def build_graph(view: InventoryView) -> DependencyGraph:
         # program). A dataset rewritten by several procs of the SAME program is a
         # normal sequential rewrite, not cross-program ambiguity — so it is not
         # flagged. Revisit if proc-level ambiguity ever needs surfacing.
-        ambiguous = len(writer_programs) > 1
+        multi_writer = len(writer_programs) > 1
+        # Flow-scoped WORK (DEFECT-5): SAS WORK is per-session, so a WORK name
+        # written by several *independent* programs is aliasing, not a shared
+        # producer — it must NOT bridge programs. A WORK dataset with a single
+        # producer (a real handoff, e.g. a sequential pipeline) and any permanent
+        # libref / external file DO bridge programs.
+        is_work = ds_id.startswith("work.")
+        work_aliasing = is_work and multi_writer
         lineage[ds_id] = DatasetLineage(
             produced_by=_unique(producers),
             consumed_by=_unique(consumers),
             writer_programs=writer_programs,
             reader_programs=reader_programs,
-            ambiguous_writer=ambiguous,
+            ambiguous_writer=multi_writer and not work_aliasing,
+            work_aliasing=work_aliasing,
         )
-        if ambiguous:
+        if work_aliasing:
+            flags.append(
+                GraphFlag("work_aliasing", {"dataset": ds_id, "writers": writer_programs})
+            )
+        elif multi_writer:
             flags.append(
                 GraphFlag("ambiguous_writer", {"dataset": ds_id, "writers": writer_programs})
             )
+        if work_aliasing:
+            continue  # aliased WORK name: no cross-program lineage
         for a in reader_programs:
             for b in writer_programs:
                 if a != b:
@@ -475,6 +489,7 @@ def graph_to_dict(graph: DependencyGraph) -> dict[str, Any]:
                 "writer_programs": list(lin.writer_programs),
                 "reader_programs": list(lin.reader_programs),
                 "ambiguous_writer": lin.ambiguous_writer,
+                "work_aliasing": lin.work_aliasing,
             }
             for ds_id, lin in graph.dataset_lineage.items()
         },
