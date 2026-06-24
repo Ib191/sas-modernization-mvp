@@ -60,7 +60,11 @@ from typing import Any
 
 from sas2py.config import Config, load_config, load_secrets
 from sas2py.llm.client import CompletionClient, LLMClient, LLMError
-from sas2py.llm.prompts import IDIOM_GUIDE, build_debug_prompt, build_translation_prompt
+from sas2py.llm.prompts import (
+    build_debug_prompt,
+    build_system_guide,
+    build_translation_prompt,
+)
 from sas2py.runner import repo_root, run_script
 
 logger = logging.getLogger(__name__)
@@ -139,6 +143,35 @@ def _load_context_slice(output_dir: Path, program_id: str) -> str:
     if path.is_file():
         return path.read_text(encoding="utf-8")
     return ""
+
+
+def _load_lessons(output_dir: Path) -> tuple[str, dict[str, str]]:
+    """Load feedback lessons from a previous run (CLAUDE.md §2 feedback loop).
+
+    Returns ``(global_text, {program_id: per_program_text})`` from
+    ``output/lessons.json`` (written by :mod:`sas2py.stages.feedback`). Empty on a
+    first run — the translator then behaves exactly as before.
+    """
+    path = output_dir / "lessons.json"
+    if not path.is_file():
+        return "", {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:  # pragma: no cover - defensive
+        logger.warning("could not read lessons.json: %s", exc)
+        return "", {}
+    return str(doc.get("global", "")), dict(doc.get("programs", {}))
+
+
+def _augment_context(context: str, program_lessons: str) -> str:
+    """Append a program's prior-run lessons to its context slice (if any)."""
+    if not program_lessons or not program_lessons.strip():
+        return context
+    block = (
+        "## Lessons learned from the previous run (apply to match the reference)\n"
+        f"{program_lessons.strip()}\n"
+    )
+    return f"{context}\n\n{block}" if context.strip() else block
 
 
 def _read_source(path: Path) -> str:
@@ -302,13 +335,13 @@ def _failed_stub(reason: str) -> str:
 
 
 def _translate_body(
-    llm: CompletionClient, sas_text: str, context: str, config: Config
+    llm: CompletionClient, sas_text: str, context: str, config: Config, system: str
 ) -> str:
     """Call the LLM once to translate SAS → a pandas module body."""
     prompt = build_translation_prompt(sas_text, context=context)
     resp = llm.complete(
         prompt,
-        system=IDIOM_GUIDE,
+        system=system,
         max_tokens=config.llm.max_tokens,
         temperature=config.llm.temperature,
     )
@@ -333,6 +366,7 @@ def _run_and_debug(
     max_attempts: int,
     generated_at: str,
     config: Config,
+    system: str,
 ) -> tuple[str, int, str | None]:
     """Validate then run the module; on failure, ask the LLM to fix and retry.
 
@@ -367,7 +401,7 @@ def _run_and_debug(
         try:
             resp = llm.complete(
                 fix_prompt,
-                system=IDIOM_GUIDE,
+                system=system,
                 max_tokens=config.llm.max_tokens,
                 temperature=config.llm.temperature,
             )
@@ -433,6 +467,14 @@ def run_translation(
     rel_by_program, procs_by_program = _program_index(inv)
     order: list[str] = graph.get("program_execution_order", [])
 
+    # Feedback loop: a previous validation run may have left lessons. The global
+    # lessons augment the system guide; per-program lessons augment each context
+    # slice. Both are empty on a first run (no-op).
+    global_lessons, program_lessons = _load_lessons(output_dir)
+    system_guide = build_system_guide(global_lessons)
+    if global_lessons.strip():
+        logger.info("applying lessons_learned from a previous run")
+
     basename = codebase_folder.name
     built_basename = built_dir / basename
     mirror_codebase(codebase_folder, built_basename)
@@ -460,12 +502,15 @@ def run_translation(
         py_path = built_basename / py_relpath
         py_path.parent.mkdir(parents=True, exist_ok=True)
         sas_text = _read_source(codebase_folder / relative_path)
-        context = _load_context_slice(output_dir, program_id)
+        context = _augment_context(
+            _load_context_slice(output_dir, program_id),
+            program_lessons.get(program_id, ""),
+        )
         logger.info("translating %s (%s)", relative_path, program_id)
 
         # --- translate (always, so the mirror stays complete) ---
         try:
-            body = _translate_body(llm, sas_text, context, config)
+            body = _translate_body(llm, sas_text, context, config, system_guide)
         except Exception as exc:  # noqa: BLE001 - record any translate failure
             py_path.write_text(
                 render_module(
@@ -505,7 +550,7 @@ def run_translation(
         status, attempts, last_error = _run_and_debug(
             llm, py_path, relative_path, program_id, proc_ids, sas_text, context, body,
             codebase_folder=codebase_folder, work_dir=work, max_attempts=max_attempts,
-            generated_at=generated_at, config=config,
+            generated_at=generated_at, config=config, system=system_guide,
         )
         result.outcomes.append(
             FileOutcome(program_id, relative_path, py_relpath, status,

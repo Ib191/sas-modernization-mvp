@@ -24,10 +24,10 @@ still to come — see the status table below.)
 | 2 | **Graph** — derive the dataset-lineage DAG, program execution order, and per-program context slices | `sas2py graph` | ✅ implemented |
 | 3 | **Translator** — LLM-assisted SAS → runnable pandas, one `.py` per `.sas`; verifies & auto-fixes each file | `sas2py translate` | ✅ implemented |
 | 4 | **Orchestrator** — DAG executor over `graph.json`; runs the pipeline in dependency order with per-program WORK isolation and **persists candidate outputs** | `sas2py run` | ✅ implemented |
-| 5 | **Validator** — run each built step and reconcile its output against the reference SAS output | `sas2py validate` | 🚧 stub |
+| 5 | **Validator** — reconcile each candidate output against the reference SAS output (aesthetic vs analytic) and emit `lessons_learned.md` | `sas2py validate` | ✅ implemented |
 | 6 | **Debugger** — iterate on files that fail to run **or fail to reconcile** | `sas2py debug` | 🚧 stub |
 
-Stages 5–6 are registered on the CLI but currently print "not implemented" and exit
+Stage 6 is registered on the CLI but currently prints "not implemented" and exits
 non-zero. The **Stage 4 orchestrator is now the canonical pipeline executor**: the
 Stage 3 translator's per-file run/debug loop is retained only for *translation
 verification + LLM repair*, not for running the pipeline.
@@ -185,6 +185,41 @@ through **permanent libraries** (e.g. `lib.x`, `sdtm.dm`) and external files. (T
 are independent — to chain programs through the orchestrator, write the handoff to a
 permanent libref.)
 
+### Stage 5 — validate against the SAS ground truth (and learn)
+
+Drop the **reference outputs the original SAS produced** into `workspace/expected/`
+as **CSV or Excel** files, one per dataset — named by dataset id (e.g.
+`lib.summary.csv`, `work.store_summary.xlsx`), or pointed at by an optional
+`expected_map.json` (`{"<dataset_id>": "<filename>"}`). Then reconcile:
+
+```bash
+python -m sas2py validate \
+    --codebase-folder examples/retail \
+    --output-dir workspace/output \
+    --expected-dir workspace/expected \
+    --no-llm                              # rule-based lessons only; omit to LLM-enrich
+# → validate: {'passed': N, 'failed': M, ...} → workspace/output/validation_report.md
+```
+
+Reconciliation is **order-insensitive and tolerance-aware** (loose by default,
+`config.yaml` → `tolerances`). Every difference is classed as:
+
+- **aesthetic** — row order, column order, dtype representation. The data is
+  equivalent, so the dataset **passes**, but the diff is still recorded; or
+- **analytic** — missing/extra rows, missing columns, out-of-tolerance values,
+  incompatible dtype. The dataset **fails**.
+
+It produces:
+
+- `workspace/output/validation_report.{json,md}` — per-dataset pass/fail + diffs;
+- `workspace/output/validation/<dataset>.json` — one structured report per dataset;
+- `workspace/output/lessons_learned.md` + `lessons/<program>.md` + `lessons.json` —
+  the **feedback loop**: every diff (aesthetic *and* analytic) becomes a concrete,
+  SAS-aware action point. On the next `translate` run these are injected back —
+  global lessons into the system idiom guide, per-program lessons into each
+  program's context — so successive runs converge toward an **exact** match,
+  cosmetics included.
+
 ---
 
 ## 4. What each command produces
@@ -197,7 +232,12 @@ workspace/
 │   ├── context/<program>.md                   # Stage 2: per-program LLM context slices
 │   ├── translation_report.json / .md          # Stage 3: per-file translation status
 │   ├── run_report.json / .md                  # Stage 4: per-program run status
-│   └── run_manifest.json                       # Stage 4: candidate-output index
+│   ├── run_manifest.json                       # Stage 4: candidate-output index
+│   ├── validation_report.json / .md            # Stage 5: per-dataset reconciliation result
+│   ├── validation/<dataset>.json               # Stage 5: structured per-dataset reports
+│   ├── lessons_learned.md / lessons.json       # Stage 5: feedback fed back into translate
+│   └── lessons/<program>.md                    # Stage 5: per-program action points
+├── expected/<dataset>.{csv,xlsx}              # Stage 5 INPUT: reference SAS outputs (ground truth)
 ├── built/<codebase-name>/                     # Stage 3: the translated 1:1 mirror (deliverable)
 │   └── …  one .py per .sas, non-.sas copied verbatim
 ├── outputs/<dataset>.parquet                   # Stage 4: persisted candidate outputs (for Validation)
@@ -226,8 +266,11 @@ python -m sas2py translate --codebase-folder <path> [--output-dir ./output]
 python -m sas2py run       --codebase-folder <path> [--output-dir ./output] [--built-dir ./built]
                            [--jobs 1] [--resume] [--from <program>] [--only <program …>] [--clean]
 
-# Stages 5–6 — registered but NOT yet implemented (print a message, exit non-zero)
-python -m sas2py validate  …   # Stage 5 — Validator (reconciliation)
+# Stage 5 — Validate (reconcile + lessons-learned feedback)
+python -m sas2py validate  --codebase-folder <path> [--output-dir ./output]
+                           [--expected-dir workspace/expected] [--outputs-dir workspace/outputs] [--no-llm]
+
+# Stage 6 — registered but NOT yet implemented (prints a message, exits non-zero)
 python -m sas2py debug     …   # Stage 6 — Debugger (fix run/reconcile failures)
 ```
 

@@ -364,7 +364,14 @@ class Inventory:
 
 
 class DiffKind(str, Enum):
-    """Dimension along which actual output diverges from expected (CLAUDE.md §2)."""
+    """Dimension along which actual output diverges from expected (CLAUDE.md §2).
+
+    Some dimensions are *aesthetic* — the data is equivalent but presented
+    differently (``ROW_ORDER``, ``COLUMN_ORDER``, and a same-SAS-family ``DTYPE``
+    representation change). These do not fail validation but are still recorded so
+    the lessons-learned feedback loop can drive the next run toward an exact match.
+    See :data:`AESTHETIC_DIFF_KINDS` and :class:`ReconciliationDiff.severity`.
+    """
 
     ROW_COUNT = "ROW_COUNT"
     MISSING_ROWS = "MISSING_ROWS"
@@ -372,6 +379,22 @@ class DiffKind(str, Enum):
     COLUMN_SET = "COLUMN_SET"
     DTYPE = "DTYPE"
     VALUE = "VALUE"
+    ROW_ORDER = "ROW_ORDER"
+    COLUMN_ORDER = "COLUMN_ORDER"
+
+
+# Severity vocabulary for a :class:`ReconciliationDiff`. An ``aesthetic`` diff keeps
+# the dataset *passing* (the data is equivalent); an ``analytic`` diff fails it.
+SEVERITY_AESTHETIC: str = "aesthetic"
+SEVERITY_ANALYTIC: str = "analytic"
+
+# Diff kinds that are aesthetic by nature (row/column ordering). ``DTYPE`` is
+# context-dependent — a same-family representation change is aesthetic, an
+# incompatible NUM/CHAR mismatch is analytic — so its severity is set by the
+# reconcile layer per-diff rather than listed here.
+AESTHETIC_DIFF_KINDS: frozenset[DiffKind] = frozenset(
+    {DiffKind.ROW_ORDER, DiffKind.COLUMN_ORDER}
+)
 
 
 class TranslationStatus(str, Enum):
@@ -619,10 +642,30 @@ class TranslationUnit:
 
 @dataclass
 class ReconciliationDiff:
-    """A single structured difference between actual and expected output (§2)."""
+    """A single structured difference between actual and expected output (§2).
+
+    Attributes
+    ----------
+    kind
+        Which equivalence dimension diverged.
+    column
+        The affected column, when the diff is column-scoped (``DTYPE``, ``VALUE``);
+        ``None`` for whole-frame diffs.
+    severity
+        ``"aesthetic"`` (data is equivalent, only presentation differs — does not
+        fail validation) or ``"analytic"`` (a real divergence — fails validation).
+        Defaults to analytic so an unclassified diff is never silently treated as
+        cosmetic (CLAUDE.md §11).
+    detail
+        Kind-specific fields (e.g. ``{"actual": n, "expected": m}`` for
+        ``ROW_COUNT``).
+    examples
+        Bounded sample of offending rows/values for human triage.
+    """
 
     kind: DiffKind
     column: str | None = None
+    severity: str = SEVERITY_ANALYTIC
     detail: dict[str, Any] = field(default_factory=dict)
     examples: list[dict[str, Any]] = field(default_factory=list)
 

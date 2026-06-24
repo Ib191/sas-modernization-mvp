@@ -16,6 +16,7 @@ authors = [{ name = "SAS Modernization MVP" }]
 dependencies = [
     "pandas>=2.1",        # canonical target library (CLAUDE.md §9)
     "pyarrow>=14.0",      # parquet engine for the WORK/libname store (§4)
+    "openpyxl>=3.1",      # read Excel reference outputs in the validator (§3.5)
     "pyyaml>=6.0",        # config/config.yaml loading (§9)
     "python-dotenv>=1.0", # secret loading from .env (§9)
     "networkx>=3.2",      # dependency DAG: topo order / cycle checks (§3.2)

@@ -15,17 +15,18 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
+from sas2py.config import load_config
+from sas2py.llm.client import LLMError
+from sas2py.runner import repo_root
 from sas2py.stages import graph as graph_stage
 from sas2py.stages import inventory as inventory_stage
 from sas2py.stages import orchestrator as orchestrator_stage
 from sas2py.stages import translator as translator_stage
+from sas2py.stages import validator as validator_stage
 
 logger = logging.getLogger(__name__)
 
-_NOT_IMPLEMENTED = (
-    "validate",
-    "debug",
-)
+_NOT_IMPLEMENTED = ("debug",)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -66,6 +67,15 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--only", nargs="+", type=str, default=None)
     rn.add_argument("--clean", action="store_true")
     rn.set_defaults(func=cmd_run)
+
+    va = sub.add_parser("validate", help="Stage 5 — reconcile outputs against reference SAS.")
+    va.add_argument("--codebase-folder", required=True, type=Path)
+    va.add_argument("--output-dir", type=Path, default=Path("output"))
+    va.add_argument("--expected-dir", type=Path, default=Path("workspace/expected"))
+    va.add_argument("--outputs-dir", type=Path, default=Path("workspace/outputs"))
+    va.add_argument("--no-llm", action="store_true",
+                    help="Rule-based lessons only; skip LLM enrichment.")
+    va.set_defaults(func=cmd_validate)
 
     for name in _NOT_IMPLEMENTED:
         p = sub.add_parser(name, help=f"Stage not yet implemented ({name}).")
@@ -147,6 +157,38 @@ def cmd_run(args: argparse.Namespace) -> int:
         f"{args.output_dir}/run_report.md"
     )
     return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    """Run Stage 5 (validator) — see :mod:`sas2py.stages.validator`."""
+    if not args.codebase_folder.is_dir():
+        logger.error("--codebase-folder is not a directory: %s", args.codebase_folder)
+        return 2
+    config = load_config(repo_root() / "config" / "config.yaml")
+
+    llm = None
+    if not args.no_llm:
+        try:
+            llm = translator_stage._build_real_client(config)
+        except LLMError as exc:
+            logger.warning("no LLM available (%s); lessons will be rule-based only.", exc)
+
+    try:
+        summary = validator_stage.run_validation(
+            args.codebase_folder, args.output_dir,
+            expected_dir=args.expected_dir, outputs_dir=args.outputs_dir,
+            config=config, llm=llm,
+        )
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
+        return 2
+
+    counts = summary.counts()
+    print(
+        f"validate: {counts} → {args.output_dir}/validation_report.md · "
+        f"lessons → {args.output_dir}/lessons_learned.md"
+    )
+    return 1 if counts["failed"] or counts["errored"] else 0
 
 
 def _make_not_implemented(stage: str):

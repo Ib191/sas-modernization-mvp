@@ -103,8 +103,8 @@ class Tolerances:
         Whether CHAR comparison is case-sensitive (SAS values are; names are not).
     """
 
-    float_rtol: float = 1.0e-9
-    float_atol: float = 1.0e-12
+    float_rtol: float = 1.0e-6
+    float_atol: float = 1.0e-9
     treat_missing_as_equal: bool = True
     strip_trailing_blanks: bool = True
     case_sensitive_char: bool = True

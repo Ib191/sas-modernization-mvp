@@ -45,8 +45,11 @@ target:
 # Consumed by sas2py/reconcile.py. Equivalence is order-insensitive; floats are
 # compared within tolerance; dtypes must be compatible.
 tolerances:
-  float_rtol: 1.0e-9        # relative tolerance for numeric columns
-  float_atol: 1.0e-12       # absolute tolerance for numeric columns
+  # Deliberately loose (CLAUDE.md §2: "not very strict"): forgives last-digit
+  # ROUND (half-away-from-zero) noise while still catching real divergence. Tighten
+  # here if a codebase needs stricter numeric equality.
+  float_rtol: 1.0e-6        # relative tolerance for numeric columns
+  float_atol: 1.0e-9        # absolute tolerance for numeric columns
   # SAS numeric missing (.) and special missings sort smallest and must be
   # matched exactly, not treated as NaN-equality (CLAUDE.md §5: missing values).
   treat_missing_as_equal: true

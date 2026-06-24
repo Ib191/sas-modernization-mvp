@@ -86,6 +86,38 @@ inputs. Output Python only — no prose, no explanation.
 """
 
 
+def build_system_guide(global_lessons: str | None = None) -> str:
+    """Return the system idiom guide, optionally augmented with global lessons.
+
+    The Stage 5 feedback loop (:mod:`sas2py.stages.feedback`) writes cross-cutting
+    lessons learned from reconciling a previous run's output against the reference
+    SAS. When present, they are appended to :data:`IDIOM_GUIDE` so every program in
+    the next ``translate`` run benefits (CLAUDE.md §2 reconciliation goal).
+
+    Parameters
+    ----------
+    global_lessons
+        Rendered global lessons text, or ``None``/empty on a first run (no-op).
+
+    Returns
+    -------
+    str
+        The system prompt to pass as ``system`` to the LLM client.
+    """
+    if not global_lessons or not global_lessons.strip():
+        return IDIOM_GUIDE
+    return (
+        IDIOM_GUIDE
+        + "\n\n# Lessons learned from previous runs (apply these to match the "
+        "reference output exactly)\n"
+        "The following action points come from reconciling a prior run against the "
+        "reference SAS output. Honor them — they cover both correctness (analytic) "
+        "and exact presentation (aesthetic: row/column order, dtypes).\n\n"
+        + global_lessons.strip()
+        + "\n"
+    )
+
+
 def build_translation_prompt(
     sas_block_text: str,
     *,
