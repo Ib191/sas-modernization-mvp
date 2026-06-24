@@ -141,6 +141,55 @@ class OrchestratorSettings:
 
 
 @dataclass
+class ModelPrice:
+    """Per-1,000-token input/output price for one model (telemetry cost estimate).
+
+    Prices are non-secret and deployment-specific (Azure custom pricing), so they
+    live in ``config.yaml`` and default to ``0.0`` (cost reported as ``0`` until set).
+
+    Attributes
+    ----------
+    input_per_1k, output_per_1k
+        Currency cost per 1,000 input / output tokens.
+    """
+
+    input_per_1k: float = 0.0
+    output_per_1k: float = 0.0
+
+
+@dataclass
+class Pricing:
+    """Token pricing table used to turn token usage into a $ estimate (telemetry).
+
+    Attributes
+    ----------
+    models
+        ``model id -> ModelPrice``. The model id is the value the provider returns
+        in :class:`~sas2py.llm.client.LLMResponse.model`.
+    default
+        Fallback price for models not listed in ``models``.
+    """
+
+    models: dict[str, ModelPrice] = field(default_factory=dict)
+    default: ModelPrice = field(default_factory=ModelPrice)
+
+    def price_for(self, model: str | None) -> ModelPrice:
+        """Return the configured price for ``model`` (or the default)."""
+        if model is not None and model in self.models:
+            return self.models[model]
+        return self.default
+
+    def cost(self, model: str | None, input_tokens: int | None, output_tokens: int | None) -> float:
+        """Estimate the $ cost of one call from its token usage."""
+        price = self.price_for(model)
+        return round(
+            (input_tokens or 0) / 1000.0 * price.input_per_1k
+            + (output_tokens or 0) / 1000.0 * price.output_per_1k,
+            6,
+        )
+
+
+@dataclass
 class Paths:
     """Resolved workspace paths (CLAUDE.md §8 layout).
 
@@ -169,6 +218,7 @@ class Config:
     tolerances: Tolerances = field(default_factory=Tolerances)
     attempts: AttemptLimits = field(default_factory=AttemptLimits)
     orchestrator: OrchestratorSettings = field(default_factory=OrchestratorSettings)
+    pricing: Pricing = field(default_factory=Pricing)
     paths: Paths | None = None
 
 
@@ -374,6 +424,8 @@ def load_config(config_path: Path, repo_root: Path | None = None) -> Config:
         fail_fast=bool(orch.get("fail_fast", False)),
     )
 
+    pricing = _parse_pricing(_section(data, "pricing"))
+
     paths = _resolve_paths(_section(data, "paths"), root)
 
     return Config(
@@ -382,8 +434,26 @@ def load_config(config_path: Path, repo_root: Path | None = None) -> Config:
         tolerances=tolerances,
         attempts=attempts,
         orchestrator=orchestrator,
+        pricing=pricing,
         paths=paths,
     )
+
+
+def _parse_pricing(pricing: dict[str, object]) -> Pricing:
+    """Build a :class:`Pricing` table from the ``pricing:`` config section."""
+
+    def _price(block: object) -> ModelPrice:
+        b = block if isinstance(block, dict) else {}
+        return ModelPrice(
+            input_per_1k=float(b.get("input_per_1k", 0.0)),  # type: ignore[arg-type]
+            output_per_1k=float(b.get("output_per_1k", 0.0)),  # type: ignore[arg-type]
+        )
+
+    models_section = pricing.get("models")
+    models: dict[str, ModelPrice] = {}
+    if isinstance(models_section, dict):
+        models = {str(name): _price(block) for name, block in models_section.items()}
+    return Pricing(models=models, default=_price(pricing.get("default")))
 
 
 def _guard_no_secrets(data: dict[str, object]) -> None:

@@ -53,10 +53,11 @@ import hashlib
 import json
 import logging
 import shutil
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sas2py.config import Config, load_config, load_secrets
 from sas2py.llm.client import CompletionClient, LLMClient, LLMError
@@ -66,6 +67,10 @@ from sas2py.llm.prompts import (
     build_translation_prompt,
 )
 from sas2py.runner import repo_root, run_script
+from sas2py.telemetry import PURPOSE_DEBUG, PURPOSE_TRANSLATE
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from sas2py.telemetry import Telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +166,11 @@ def _load_lessons(output_dir: Path) -> tuple[str, dict[str, str]]:
         logger.warning("could not read lessons.json: %s", exc)
         return "", {}
     return str(doc.get("global", "")), dict(doc.get("programs", {}))
+
+
+def _maybe_step(telemetry: "Telemetry | None", name: str):
+    """Telemetry step context for a program, or a no-op when telemetry is absent."""
+    return telemetry.step(name) if telemetry is not None else nullcontext()
 
 
 def _augment_context(context: str, program_lessons: str) -> str:
@@ -335,9 +345,16 @@ def _failed_stub(reason: str) -> str:
 
 
 def _translate_body(
-    llm: CompletionClient, sas_text: str, context: str, config: Config, system: str
+    llm: CompletionClient,
+    sas_text: str,
+    context: str,
+    config: Config,
+    system: str,
+    telemetry: "Telemetry | None" = None,
 ) -> str:
     """Call the LLM once to translate SAS → a pandas module body."""
+    if telemetry is not None:
+        telemetry.set_purpose(PURPOSE_TRANSLATE)
     prompt = build_translation_prompt(sas_text, context=context)
     resp = llm.complete(
         prompt,
@@ -367,6 +384,7 @@ def _run_and_debug(
     generated_at: str,
     config: Config,
     system: str,
+    telemetry: "Telemetry | None" = None,
 ) -> tuple[str, int, str | None]:
     """Validate then run the module; on failure, ask the LLM to fix and retry.
 
@@ -398,6 +416,8 @@ def _run_and_debug(
         fix_prompt = build_debug_prompt(
             current_body, last_error or "", original_sas=sas_text, context=context
         )
+        if telemetry is not None:
+            telemetry.set_purpose(PURPOSE_DEBUG)
         try:
             resp = llm.complete(
                 fix_prompt,
@@ -435,6 +455,7 @@ def run_translation(
     max_attempts: int = 5,
     run_loop: bool = True,
     work_dir: Path | None = None,
+    telemetry: "Telemetry | None" = None,
 ) -> TranslationResult:
     """Translate a codebase in dependency order, run/debug each file, write reports.
 
@@ -457,6 +478,12 @@ def run_translation(
         If ``False``, only produce the mirror (no run/debug).
     work_dir
         WORK store for the run harness; defaults to ``<repo>/workspace/work``.
+    telemetry
+        Optional :class:`~sas2py.telemetry.Telemetry` recorder. When given, each
+        program is timed as a step and LLM calls are tagged ``translate``/``debug``
+        (the ``llm`` is expected to be a
+        :class:`~sas2py.telemetry.RecordingClient`). ``None`` leaves behavior
+        unchanged.
 
     Returns
     -------
@@ -508,58 +535,60 @@ def run_translation(
         )
         logger.info("translating %s (%s)", relative_path, program_id)
 
-        # --- translate (always, so the mirror stays complete) ---
-        try:
-            body = _translate_body(llm, sas_text, context, config, system_guide)
-        except Exception as exc:  # noqa: BLE001 - record any translate failure
+        with _maybe_step(telemetry, program_id):
+            # --- translate (always, so the mirror stays complete) ---
+            try:
+                body = _translate_body(llm, sas_text, context, config, system_guide, telemetry)
+            except Exception as exc:  # noqa: BLE001 - record any translate failure
+                py_path.write_text(
+                    render_module(
+                        relative_path, program_id, proc_ids, sas_text,
+                        _failed_stub(f"translation error: {exc}"), generated_at,
+                    ),
+                    encoding="utf-8",
+                )
+                result.outcomes.append(
+                    FileOutcome(program_id, relative_path, py_relpath,
+                                STATUS_TRANSLATE_ERROR, last_error=str(exc))
+                )
+                if not halted:
+                    halted = True
+                    result.halted_at = program_id
+                continue
+
             py_path.write_text(
-                render_module(
-                    relative_path, program_id, proc_ids, sas_text,
-                    _failed_stub(f"translation error: {exc}"), generated_at,
-                ),
+                render_module(relative_path, program_id, proc_ids, sas_text, body, generated_at),
                 encoding="utf-8",
             )
-            result.outcomes.append(
-                FileOutcome(program_id, relative_path, py_relpath,
-                            STATUS_TRANSLATE_ERROR, last_error=str(exc))
+
+            # --- verify (run/debug) unless skipped or halted ---
+            if not run_loop:
+                result.outcomes.append(
+                    FileOutcome(program_id, relative_path, py_relpath, STATUS_UNVERIFIED,
+                                note="run loop skipped (--no-run)")
+                )
+                continue
+            if halted:
+                result.outcomes.append(
+                    FileOutcome(program_id, relative_path, py_relpath, STATUS_UNVERIFIED,
+                                note=f"verification halted at {result.halted_at}")
+                )
+                continue
+
+            status, attempts, last_error = _run_and_debug(
+                llm, py_path, relative_path, program_id, proc_ids, sas_text, context, body,
+                codebase_folder=codebase_folder, work_dir=work, max_attempts=max_attempts,
+                generated_at=generated_at, config=config, system=system_guide,
+                telemetry=telemetry,
             )
-            if not halted:
+            result.outcomes.append(
+                FileOutcome(program_id, relative_path, py_relpath, status,
+                            attempts=attempts, ran=True, last_error=last_error)
+            )
+            if status == STATUS_FLOW_FAILED:
                 halted = True
                 result.halted_at = program_id
-            continue
-
-        py_path.write_text(
-            render_module(relative_path, program_id, proc_ids, sas_text, body, generated_at),
-            encoding="utf-8",
-        )
-
-        # --- verify (run/debug) unless skipped or halted ---
-        if not run_loop:
-            result.outcomes.append(
-                FileOutcome(program_id, relative_path, py_relpath, STATUS_UNVERIFIED,
-                            note="run loop skipped (--no-run)")
-            )
-            continue
-        if halted:
-            result.outcomes.append(
-                FileOutcome(program_id, relative_path, py_relpath, STATUS_UNVERIFIED,
-                            note=f"verification halted at {result.halted_at}")
-            )
-            continue
-
-        status, attempts, last_error = _run_and_debug(
-            llm, py_path, relative_path, program_id, proc_ids, sas_text, context, body,
-            codebase_folder=codebase_folder, work_dir=work, max_attempts=max_attempts,
-            generated_at=generated_at, config=config, system=system_guide,
-        )
-        result.outcomes.append(
-            FileOutcome(program_id, relative_path, py_relpath, status,
-                        attempts=attempts, ran=True, last_error=last_error)
-        )
-        if status == STATUS_FLOW_FAILED:
-            halted = True
-            result.halted_at = program_id
-            logger.warning("flow_failed at %s; halting verification", program_id)
+                logger.warning("flow_failed at %s; halting verification", program_id)
 
     write_reports(result, output_dir)
     return result

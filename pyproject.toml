@@ -27,6 +27,9 @@ dependencies = [
 # DuckDB is an optional, documented consideration for PROC SQL-heavy translation
 # (CLAUDE.md §9) — not required for v1.
 duckdb = ["duckdb>=0.10"]
+# The Streamlit control/observability UI (timing, tokens/cost, validation).
+# Altair ships with Streamlit, so it is not listed separately.
+ui = ["streamlit>=1.30"]
 dev = [
     "pytest>=8.0",
     "ruff>=0.5",

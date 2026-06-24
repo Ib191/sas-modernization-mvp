@@ -57,6 +57,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     import pandas as pd
 
     from sas2py.llm.client import CompletionClient
+    from sas2py.telemetry import Telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,7 @@ def run_validation(
     outputs_dir: Path,
     config: Config,
     llm: "CompletionClient | None" = None,
+    telemetry: "Telemetry | None" = None,
 ) -> ValidationSummary:
     """Reconcile every candidate output against its reference and write reports.
 
@@ -156,11 +158,17 @@ def run_validation(
             summary.unmatched_expected.append(path.name)
 
     write_reports(summary, output_dir)
+    if telemetry is not None:
+        telemetry.record.validation = _validation_snapshot(summary)
 
     # Feedback loop: derive lessons from ALL diffs (aesthetic + analytic) and write
     # the global + per-program guidance the next translate run consumes.
     lessons = feedback.derive_lessons(summary.reports)
     if llm is not None and lessons.items:
+        if telemetry is not None:
+            from sas2py.telemetry import PURPOSE_VALIDATE_ENRICH
+
+            telemetry.set_purpose(PURPOSE_VALIDATE_ENRICH)
         try:
             feedback.enrich_with_llm(lessons, llm, config)
         except Exception as exc:  # noqa: BLE001 - enrichment is best-effort
@@ -168,6 +176,26 @@ def run_validation(
     feedback.write_lessons(lessons, output_dir)
 
     return summary
+
+
+def _validation_snapshot(summary: ValidationSummary) -> dict[str, object]:
+    """Per-dataset pass/fail + diff counts for the telemetry record (cross-run view)."""
+    datasets: dict[str, object] = {}
+    for r in summary.reports:
+        ds = str(r.metrics.get("dataset_id", "?"))
+        datasets[ds] = {
+            "passed": r.passed,
+            "produced_by": r.metrics.get("produced_by"),
+            "analytic_diffs": int(r.metrics.get("analytic_diffs", 0)),
+            "aesthetic_diffs": int(r.metrics.get("aesthetic_diffs", 0)),
+            "runtime_error": r.runtime_error,
+        }
+    return {
+        "counts": summary.counts(),
+        "datasets": datasets,
+        "unmatched_actual": summary.unmatched_actual,
+        "unmatched_expected": summary.unmatched_expected,
+    }
 
 
 def validate_all(

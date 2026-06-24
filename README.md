@@ -32,6 +32,22 @@ non-zero. The **Stage 4 orchestrator is now the canonical pipeline executor**: t
 Stage 3 translator's per-file run/debug loop is retained only for *translation
 verification + LLM repair*, not for running the pipeline.
 
+### One command + a control UI
+
+`sas2py pipeline` runs **all stages end-to-end under one run id**, into an isolated
+`workspace/runs/<run_id>/`, recording **timing + token/cost telemetry** at
+run → stage → program → LLM-call granularity, and **seeds each run's lessons from the
+previous run of the same codebase** (so the feedback loop is measurable):
+
+```bash
+python -m sas2py pipeline --codebase-folder examples/retail --expected-dir workspace/expected
+```
+
+A **Streamlit control center** launches runs and explores them (timing, tokens/cost,
+validation with live side-by-side + feedback trend) — see
+[§ Control center (telemetry + UI)](#control-center-telemetry--ui). All telemetry is
+local JSON under `workspace/runs/` (gitignored); no cloud.
+
 ---
 
 ## 1. Setup
@@ -241,9 +257,13 @@ workspace/
 ├── built/<codebase-name>/                     # Stage 3: the translated 1:1 mirror (deliverable)
 │   └── …  one .py per .sas, non-.sas copied verbatim
 ├── outputs/<dataset>.parquet                   # Stage 4: persisted candidate outputs (for Validation)
-└── work/                                       # the datastore (parquet intermediates)
-    ├── _shared/                                #   permanent-libref + file: datasets (shared)
-    └── _work/<program>/                        #   per-program WORK (isolated) — orchestrator runs
+├── work/                                       # the datastore (parquet intermediates)
+│   ├── _shared/                                #   permanent-libref + file: datasets (shared)
+│   └── _work/<program>/                        #   per-program WORK (isolated) — orchestrator runs
+└── runs/<run_id>/                              # `sas2py pipeline`: one self-contained run
+    ├── run.json                                #   telemetry (timing + tokens + cost + validation)
+    ├── output/ outputs/ built/ work/ expected/ #   per-run artifacts (isolated, comparable)
+    └── logs/pipeline.log                        #   captured stage logs
 ```
 
 The mirror is namespaced as `built/<codebase-name>/` so `built/` can later hold
@@ -270,6 +290,10 @@ python -m sas2py run       --codebase-folder <path> [--output-dir ./output] [--b
 python -m sas2py validate  --codebase-folder <path> [--output-dir ./output]
                            [--expected-dir workspace/expected] [--outputs-dir workspace/outputs] [--no-llm]
 
+# Pipeline — all stages under one run id, with telemetry (timing + tokens + cost)
+python -m sas2py pipeline   --codebase-folder <path> [--expected-dir workspace/expected]
+                           [--run-id <id>] [--runs-root workspace/runs] [--max-attempts 5]
+
 # Stage 6 — registered but NOT yet implemented (prints a message, exits non-zero)
 python -m sas2py debug     …   # Stage 6 — Debugger (fix run/reconcile failures)
 ```
@@ -277,11 +301,41 @@ python -m sas2py debug     …   # Stage 6 — Debugger (fix run/reconcile failu
 `--resume` skips programs whose outputs already exist; `--from <program>` runs from
 a program onward; `--only <program …>` runs a subset plus its required upstream;
 `--clean` wipes `work/` and `outputs/` first. `--jobs >1` is accepted but v1 runs
-sequentially (deterministic).
+sequentially (deterministic). `translate` / `run` / `validate` also accept
+`--run-id <id>` to record their telemetry into an existing run.
 
 Each stage is also runnable directly as a module, e.g.
 `python -m sas2py.stages.inventory …`, `python -m sas2py.stages.graph …`,
 `python -m sas2py.stages.translator …`.
+
+## Control center (telemetry + UI)
+
+`sas2py pipeline` runs all stages under one **run id** into a self-contained
+`workspace/runs/<run_id>/`, recording **timing + token/cost** at
+run → stage → program → LLM-call granularity (`run.json`). Per-run isolation makes
+runs **comparable** and enables historical **side-by-side** data; each run is also
+seeded with the **previous run's `lessons.json`** for the same codebase, so the
+feedback loop is explicit and measurable. Set per-model prices under `pricing:` in
+`config.yaml` to turn token counts into a `$` estimate (defaults to `0`).
+
+A **Streamlit** app provides the control surface:
+
+```bash
+pip install -e .[ui]            # adds streamlit (Altair ships with it)
+streamlit run ui/app.py
+```
+
+Four pages, all reading the local JSON store (no cloud):
+
+1. **Runs & Launch** — run history; **launch** a run (pick codebase + expected folder)
+   as a background pipeline with live status.
+2. **Timing** — per-run stage breakdown, per-program drill-down (slowest highlighted),
+   cross-run comparison.
+3. **Tokens & cost** — totals + breakdown by stage / program / **call purpose**
+   (translate vs debug vs validate-enrich), cross-run trend.
+4. **Validation** — per-dataset pass/fail + structured diffs, **live side-by-side**
+   (actual vs ground truth, mismatched columns highlighted), and a
+   **feedback-effectiveness** view (analytic-diff trend + per-dataset delta across runs).
 
 ## 6. Run on your own codebase
 

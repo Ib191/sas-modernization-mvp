@@ -66,6 +66,23 @@ orchestrator:
   max_parallelism: 4        # independent-branch parallelism degree
   fail_fast: false          # continue other branches when one node fails
 
+# --- Token pricing (telemetry $ cost estimate) -------------------------------
+# Non-secret, deployment-specific. Cost = input_tokens/1000*input_per_1k +
+# output_tokens/1000*output_per_1k. Defaults to 0 (cost shown as 0) until you set
+# your Azure deployment's prices. Keys under `models` are the model id the provider
+# returns (LLMResponse.model). Consumed by sas2py/telemetry.py.
+pricing:
+  default:
+    input_per_1k: 0.0
+    output_per_1k: 0.0
+  models:
+    jlhoest-gpt-5.4:
+      input_per_1k: 0.0
+      output_per_1k: 0.0
+    jlhoest-claude-opus-4-7:
+      input_per_1k: 0.0
+      output_per_1k: 0.0
+
 # --- Paths (relative to repo root unless absolute) ---------------------------
 # Mirror of the §8 workspace layout. `built/` and `output/` may be promoted to
 # top-level later; kept under workspace/ by default (CLAUDE.md §8).
